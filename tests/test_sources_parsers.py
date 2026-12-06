@@ -227,3 +227,698 @@ def test_statcan_wds_vector_json_parses_monthly_and_quarterly(tmp_path: Path):
     pq.write_text(json.dumps([{"status": "FAILED", "object": "bad vector"}]), encoding="utf-8")
     with pytest.raises(ValueError, match="not SUCCESS"):
         statcan.parse_vector_json(pq)
+
+
+class _FakeResp:
+    def __init__(self, status_code: int, content: bytes, url: str) -> None:
+        self.status_code = status_code
+        self.content = content
+        self.url = url
+
+
+def test_raw_store_diagnostic_vs_required_failures(tmp_path: Path, monkeypatch):
+    import pytest
+
+    from ffcast.data import raw
+    from ffcast.data.raw import DownloadError, RawStore
+
+    monkeypatch.setattr(raw, "RETRY_WAITS", (0, 0))
+    calls: list[str] = []
+
+    def fake_get(url, params=None, headers=None, timeout=300):
+        calls.append(url)
+        return _FakeResp(403, b"forbidden", url)
+
+    monkeypatch.setattr(raw.requests, "get", fake_get)
+
+    store = RawStore(root=tmp_path / "raw", today=dt.date(2026, 12, 25))
+    with pytest.raises(DownloadError):
+        store.fetch("rtd-bulk", "quarterly.zip", "https://example.test/q.zip", required=False)
+    assert store.failures == []
+    assert store.required_failed == set()
+    assert store.required_ok == set()
+    assert len(store.diagnostic_failures) == 1
+    assert "rtd-bulk/quarterly.zip" in store.diagnostic_failures[0]
+
+    # Same-session deduplication for diagnostic failure: no new HTTP calls or duplicate messages
+    n_calls = len(calls)
+    with pytest.raises(DownloadError):
+        store.fetch("rtd-bulk", "quarterly.zip", "https://example.test/q.zip", required=False)
+    assert len(calls) == n_calls
+    assert len(store.diagnostic_failures) == 1
+
+
+def test_raw_store_quarantine_and_same_session_dedup(tmp_path: Path, monkeypatch):
+    import json
+
+    import pytest
+
+    from ffcast.data import raw
+    from ffcast.data.raw import DownloadError, RawStore, sha256_bytes
+
+    monkeypatch.setattr(raw, "RETRY_WAITS", (0, 0))
+    calls: list[str] = []
+    payload = b"<html>cloudflare</html>"
+
+    def fake_get(url, params=None, headers=None, timeout=300):
+        calls.append(url)
+        return _FakeResp(200, payload, url)
+
+    monkeypatch.setattr(raw.requests, "get", fake_get)
+
+    day = dt.date(2026, 12, 25)
+    raw_root = tmp_path / "raw"
+    store = RawStore(root=raw_root, today=day)
+    rf = store.fetch("dbnomics", "bad.json", "https://example.test/bad.json", required=True)
+    assert ("dbnomics", "bad.json") in store.required_ok
+    assert ("dbnomics", "bad.json") not in store.required_failed
+
+    msg = store.quarantine(rf, "ValueError: bad json", required=True)
+    assert "dbnomics/bad.json: quarantined (ValueError: bad json)" == msg
+    assert ("dbnomics", "bad.json") not in store.required_ok
+    assert ("dbnomics", "bad.json") in store.required_failed
+    assert store.failures == [msg]
+
+    # Original file renamed to *.quarantine.<sha12> with bytes intact; manifest verify stays clean
+    qname = f"bad.json.quarantine.{sha256_bytes(payload)[:12]}"
+    qpath = rf.path.parent / qname
+    assert not rf.path.exists()
+    assert qpath.exists()
+    assert qpath.read_bytes() == payload
+    assert store.verify("dbnomics", day) == []
+    manifest = json.loads(store.manifest_path("dbnomics", day).read_text(encoding="utf-8"))
+    assert "bad.json" not in manifest["files"]
+    assert manifest["files"][qname]["quarantined"] == "ValueError: bad json"
+
+    # Second fetch in the SAME session raises immediately without hitting requests.get or duplicating failure
+    n_calls = len(calls)
+    with pytest.raises(DownloadError, match="quarantined"):
+        store.fetch("dbnomics", "bad.json", "https://example.test/bad.json", required=True)
+    assert len(calls) == n_calls
+    assert store.failures == [msg]
+
+    # New RawStore session on the same day with reuse=True re-fetches from network and succeeds
+    good_payload = b'{"ok": true}'
+    monkeypatch.setattr(raw.requests, "get", lambda url, **kw: _FakeResp(200, good_payload, url))
+    store2 = RawStore(root=raw_root, today=day)
+    rf2 = store2.fetch("dbnomics", "bad.json", "https://example.test/bad.json", required=True)
+    assert rf2.path.exists()
+    assert rf2.path.read_bytes() == good_payload
+    assert ("dbnomics", "bad.json") in store2.required_ok
+    assert store2.required_failed == set()
+    assert store2.failures == []
+    assert qpath.exists()  # quarantined bytes kept on disk
+    assert store2.verify("dbnomics", day) == []
+
+
+def test_raw_store_same_session_network_failure_dedup(tmp_path: Path, monkeypatch):
+    import pytest
+
+    from ffcast.data import raw
+    from ffcast.data.raw import DownloadError, RawStore
+
+    monkeypatch.setattr(raw, "RETRY_WAITS", (0, 0))
+    calls = 0
+
+    def fake_get(url, **kw):
+        nonlocal calls
+        calls += 1
+        return _FakeResp(503, b"unavailable", url)
+
+    monkeypatch.setattr(raw.requests, "get", fake_get)
+    store = RawStore(root=tmp_path / "raw", today=dt.date(2026, 12, 25))
+    with pytest.raises(DownloadError):
+        store.fetch("oecd", "series.csv", "https://example.test/s.csv", required=True)
+    assert calls == 3
+    assert len(store.failures) == 1
+    assert ("oecd", "series.csv") in store.required_failed
+
+    with pytest.raises(DownloadError):
+        store.fetch("oecd", "series.csv", "https://example.test/s.csv", required=True)
+    assert calls == 3  # no extra retries in the same session
+    assert len(store.failures) == 1
+
+
+def test_statcan_try_download_full_table_handles_403_and_bad_200_diagnostics(
+    tmp_path: Path, monkeypatch
+):
+    import json
+
+    from ffcast.data import raw
+    from ffcast.data.raw import RawStore
+    from ffcast.data.sources import statcan
+
+    monkeypatch.setattr(raw, "RETRY_WAITS", (0, 0))
+    day = dt.date(2026, 12, 25)
+
+    # 1. HTTP 403 on link JSON
+    monkeypatch.setattr(raw.requests, "get", lambda url, **kw: _FakeResp(403, b"denied", url))
+    s1 = RawStore(root=tmp_path / "r1", today=day)
+    assert statcan.try_download_full_table(s1, "36100431", required=False) is None
+    assert s1.failures == []
+    assert len(s1.diagnostic_failures) == 1
+
+    # 2. HTTP 200 with malformed JSON
+    monkeypatch.setattr(raw.requests, "get", lambda url, **kw: _FakeResp(200, b"not-json", url))
+    s2 = RawStore(root=tmp_path / "r2", today=day)
+    assert statcan.try_download_full_table(s2, "36100431", required=False) is None
+    assert s2.failures == []
+    assert len(s2.diagnostic_failures) == 1
+    assert s2.verify("statcan", day) == []
+
+    # 3. HTTP 200 with FAILED / missing object URL
+    monkeypatch.setattr(
+        raw.requests,
+        "get",
+        lambda url, **kw: _FakeResp(200, json.dumps({"status": "FAILED"}).encode(), url),
+    )
+    s3 = RawStore(root=tmp_path / "r3", today=day)
+    assert statcan.try_download_full_table(s3, "36100431", required=False) is None
+    assert s3.failures == []
+    assert len(s3.diagnostic_failures) == 1
+    assert s3.verify("statcan", day) == []
+
+    # 4. HTTP 200 link JSON pointing to HTTP 200 HTML non-zip payload
+    def html_zip_get(url, **kw):
+        if "getFullTableDownloadCSV" in url:
+            return _FakeResp(
+                200, json.dumps({"object": "https://example.test/36100431.zip"}).encode(), url
+            )
+        return _FakeResp(200, b"<html>challenge</html>", url)
+
+    monkeypatch.setattr(raw.requests, "get", html_zip_get)
+    s4 = RawStore(root=tmp_path / "r4", today=day)
+    assert statcan.try_download_full_table(s4, "36100431", required=False) is None
+    assert s4.failures == []
+    assert len(s4.diagnostic_failures) == 1
+    assert s4.verify("statcan", day) == []
+
+
+def test_run_data_diagnostic_vs_required_quarantine_and_retry(tmp_path: Path, monkeypatch):
+    import json
+
+    from ffcast.config import Target, load_config
+    from ffcast.data import pipeline, raw
+    from ffcast.data.raw import RawStore
+
+    monkeypatch.setattr(raw, "RETRY_WAITS", (0, 0))
+    day = dt.date(2026, 12, 25)
+    base_cfg = load_config()
+
+    # Minimal synthetic config:
+    # - CA/gdp: statcan_rt (36100431 probe diagnostic + dbnomics required) + fallback oecd (B1GQ_Q) + latest valet
+    # - CA/consumption: shares dbnomics 36100431
+    # - cross_check_oecd: overlaps CA B1GQ_Q (must stay required=True, not duplicated) + EA PRVM (diagnostic)
+    # - cross_check_rtd_keys: one non-overlapping RTD key (diagnostic)
+    cfg = base_cfg.model_copy(
+        update={
+            "economies": ["CA"],
+            "targets": {
+                "CA": {
+                    "gdp": Target(
+                        name="GDP",
+                        freq="Q",
+                        vintages={
+                            "source": "statcan_rt",
+                            "table": "36100431",
+                            "fallback": {
+                                "source": "oecd",
+                                "measure": "B1GQ_Q",
+                                "unit": "XDC",
+                                "activity": "_T",
+                            },
+                        },
+                        latest={"source": "valet", "series": "V_TEST"},
+                        transform="log_diff",
+                    ),
+                    "consumption": Target(
+                        name="Consumption",
+                        freq="Q",
+                        vintages={
+                            "source": "statcan_rt",
+                            "table": "36100431",
+                        },
+                        latest={"source": "valet", "series": "V_TEST2"},
+                        transform="log_diff",
+                    ),
+                }
+            },
+            "conditioning": {"CA": []},
+            "vintage_sources": {
+                **base_cfg.vintage_sources,
+                "cross_check_oecd": [
+                    {
+                        "econ": "CA",
+                        "freq": "Q",
+                        "measure": "B1GQ_Q",
+                        "unit": "XDC",
+                        "activity": "_T",
+                    },
+                    {"econ": "EA", "freq": "M", "measure": "PRVM", "unit": "IX", "activity": "BTE"},
+                ],
+                "cross_check_rtd_keys": ["M.S0.Y.I_XCONS.X"],
+            },
+        }
+    )
+
+    good_dbnomics = json.dumps(
+        {
+            "series": {
+                "num_found": 2,
+                "docs": [
+                    {
+                        "dimensions": {
+                            "estim": "estim_24",
+                            "price": "price_1",
+                            "sea_adj": "sea_adj_1",
+                            "relea": "R1",
+                        },
+                        "dimensions_labels": {"relea": "January 15, 2026"},
+                        "period": ["2025-Q3"],
+                        "value": [100.0],
+                    },
+                    {
+                        "dimensions": {
+                            "estim": "estim_12",
+                            "price": "price_1",
+                            "sea_adj": "sea_adj_1",
+                            "relea": "R1",
+                        },
+                        "dimensions_labels": {"relea": "January 15, 2026"},
+                        "period": ["2025-Q3"],
+                        "value": [50.0],
+                    },
+                ],
+            },
+            "dataset": {"dimensions_values_labels": {"relea": {"R1": "January 15, 2026"}}},
+        }
+    ).encode()
+    good_oecd_ca = (
+        b"DATAFLOW,REF_AREA,FREQ,MEASURE,UNIT_MEASURE,ACTIVITY,EDITION,TIME_PERIOD,OBS_VALUE\n"
+        b"X,CAN,Q,B1GQ_Q,XDC,_T,202612,2026-Q3,100.0\n"
+    )
+    good_valet_1 = json.dumps(
+        {"observations": [{"d": "2026-11-01", "V_TEST": {"v": "10.0"}}]}
+    ).encode()
+    empty_valet_2 = json.dumps(
+        {"observations": [{"d": "2026-11-01", "V_TEST2": {"v": ""}}]}
+    ).encode()
+    good_valet_2 = json.dumps(
+        {"observations": [{"d": "2026-11-01", "V_TEST2": {"v": "20.0"}}]}
+    ).encode()
+
+    # Pass 1:
+    # - Diagnostic failures: 36100431 probe (403), EA PRVM (403), RTD cross-check (200 corrupt CSV), RTD_BULK (403)
+    # - Required failure: V_TEST2 returns HTTP 200 with 0 finite observations (quarantined)
+    # - Required failure: dbnomics returns HTTP 200 corrupt JSON (quarantined; shared by gdp & consumption)
+    mode = {"bad": True}
+    statcan_probe_calls = 0
+
+    def fake_get(url, params=None, headers=None, timeout=300):
+        nonlocal statcan_probe_calls
+        if "statcan.gc.ca" in url:
+            statcan_probe_calls += 1
+            return _FakeResp(403, b"cf", url)
+        if "db.nomics.world" in url:
+            return _FakeResp(200, b"{corrupt" if mode["bad"] else good_dbnomics, url)
+        if "sdmx.oecd.org" in url and "/CAN." in url:
+            return _FakeResp(200, good_oecd_ca, url)
+        if "sdmx.oecd.org" in url:
+            return _FakeResp(403, b"denied", url)
+        if "V_TEST2" in url:
+            return _FakeResp(200, empty_valet_2 if mode["bad"] else good_valet_2, url)
+        if "V_TEST" in url:
+            return _FakeResp(200, good_valet_1, url)
+        if "service/data/RTD" in url:
+            return _FakeResp(200, b"<html>error</html>", url)
+        if "data.ecb.europa.eu" in url:
+            return _FakeResp(403, b"not found", url)
+        raise AssertionError(f"unexpected URL {url}")
+
+    monkeypatch.setattr(raw.requests, "get", fake_get)
+
+    raw_root = tmp_path / "raw"
+    out_root = tmp_path / "norm"
+    store1 = RawStore(root=raw_root, today=day)
+    rep1 = pipeline.run_data(cfg, store1, out_root=out_root)
+
+    # 36-10-0431 full-table zip probed at most once despite two statcan_rt targets (403 does not retry)
+    assert statcan_probe_calls == 1
+    assert len(store1.required_failed) == 2
+    assert (
+        "dbnomics",
+        "STATCAN_36100431_estim_24-estim_12_price_1_sea_adj_1.json",
+    ) in store1.required_failed
+    assert ("valet", "V_TEST2.json") in store1.required_failed
+    assert len(store1.failures) == 2  # deduplicated across CA/gdp and CA/consumption
+    assert ("oecd", "CAN_Q_B1GQ_Q_XDC__T.csv") in store1.required_ok
+    assert ("valet", "V_TEST.json") in store1.required_ok
+    assert not (out_root / "valet_V_TEST2.parquet").exists()
+    assert not (
+        out_root / "dbnomics_STATCAN_36100431_estim_24-estim_12_price_1_sea_adj_1.parquet"
+    ).exists()
+    # Diagnostic failures captured in rep.problems + diagnostic_failures without polluting store.failures
+    assert any("rtd-bulk" in m for m in store1.diagnostic_failures)
+    assert any("rtd/RTD_M_S0_Y_I_XCONS_X_history.csv" in m for m in store1.diagnostic_failures)
+    assert any("oecd/EA18_M_PRVM_IX_BTE.csv" in m for m in store1.diagnostic_failures)
+    assert any("statcan/36100431_download_link.json" in m for m in store1.diagnostic_failures)
+    assert any("RTD bulk" in p for p in rep1.problems)
+
+    # Pass 2: retry on the same day after required sources recover
+    mode["bad"] = False
+    store2 = RawStore(root=raw_root, today=day)
+    rep2 = pipeline.run_data(cfg, store2, out_root=out_root)
+    assert store2.failures == []
+    assert store2.required_failed == set()
+    assert (
+        "dbnomics",
+        "STATCAN_36100431_estim_24-estim_12_price_1_sea_adj_1.json",
+    ) in store2.required_ok
+    assert ("valet", "V_TEST2.json") in store2.required_ok
+    assert (out_root / "valet_V_TEST2.parquet").exists()
+    assert "valet:V_TEST2" in rep2.series
+    assert "dbnomics:STATCAN/36100431/estim_24.price_1.sea_adj_1" in rep2.series
+    assert "dbnomics:STATCAN/36100431/estim_12.price_1.sea_adj_1" in rep2.series
+    # Verify statcan_probe_done didn't fail or pollute required_failed
+    assert store2.verify("dbnomics", day) == []
+    assert store2.verify("valet", day) == []
+
+
+def test_run_data_statcan_wds_quarantine_falls_back_to_manual(tmp_path: Path, monkeypatch):
+    import zipfile
+
+    from ffcast.config import Target, load_config
+    from ffcast.data import pipeline, raw
+    from ffcast.data.raw import RawStore
+
+    monkeypatch.setattr(raw, "RETRY_WAITS", (0, 0))
+    day = dt.date(2026, 12, 25)
+    base_cfg = load_config()
+    cfg = base_cfg.model_copy(
+        update={
+            "economies": ["CA"],
+            "targets": {
+                "CA": {
+                    "cpi_core": Target(
+                        name="Core CPI",
+                        freq="M",
+                        vintages=None,
+                        latest={
+                            "source": "statcan_wds",
+                            "table": "18100256",
+                            "vector": 1675033092,
+                            "fallback": {
+                                "source": "statcan_manual",
+                                "table": "18100256",
+                                "member": {"GEO": "Canada", "Products": "Core"},
+                            },
+                        },
+                        transform="log_diff",
+                    )
+                }
+            },
+            "conditioning": {"CA": []},
+            "vintage_sources": {
+                **base_cfg.vintage_sources,
+                "cross_check_oecd": [],
+                "cross_check_rtd_keys": [],
+            },
+        }
+    )
+
+    csv = (
+        '"REF_DATE","GEO","Products","VECTOR","VALUE"\n'
+        '"2026-10","Canada","Core","v1675033092","159.2"\n'
+    )
+    manual_zip = tmp_path / "18100256-eng.zip"
+    with zipfile.ZipFile(manual_zip, "w") as zf:
+        zf.writestr("18100256.csv", "\ufeff" + csv)
+
+    raw_root = tmp_path / "raw"
+    out_root = tmp_path / "norm"
+    store = RawStore(root=raw_root, today=day)
+    store.register_manual("statcan", manual_zip, "owner download")
+
+    def fake_get(url, **kw):
+        if "statcan.gc.ca" in url:
+            return _FakeResp(200, b'[{"status": "FAILED", "object": "bad"}]', url)
+        return _FakeResp(403, b"diag", url)
+
+    monkeypatch.setattr(raw.requests, "get", fake_get)
+    rep = pipeline.run_data(cfg, store, out_root=out_root)
+    assert ("statcan-wds", "18100256_v1675033092.json") in store.required_failed
+    assert len(store.failures) == 1
+    assert "statcan:18100256:v1675033092" in rep.series
+    assert any("using fallback latest source" in p for p in rep.problems)
+    assert store.verify("statcan-wds", day) == []
+
+
+def test_local_paths_scrubbed_from_quarantine_and_attribute_error_caught(
+    tmp_path: Path, monkeypatch
+):
+    from ffcast.config import Target, load_config
+    from ffcast.data import pipeline, raw
+    from ffcast.data.raw import RawStore
+
+    monkeypatch.setattr(raw, "RETRY_WAITS", (0, 0))
+    day = dt.date(2026, 12, 25)
+    store = RawStore(root=tmp_path / "raw", today=day)
+
+    # JSON shape triggering AttributeError in statcan.parse_vector_json (1-char string -> d[0].get)
+    monkeypatch.setattr(raw.requests, "get", lambda url, **kw: _FakeResp(200, b'"x"', url))
+    base_cfg = load_config()
+    cfg = base_cfg.model_copy(
+        update={
+            "economies": ["CA"],
+            "targets": {
+                "CA": {
+                    "unemp": Target(
+                        name="Unemp",
+                        freq="M",
+                        vintages={},
+                        latest={"source": "statcan_wds", "table": "14100287", "vector": 2062815},
+                        transform="diff",
+                    )
+                }
+            },
+            "conditioning": {"CA": []},
+            "vintage_sources": {
+                **base_cfg.vintage_sources,
+                "cross_check_oecd": [],
+                "cross_check_rtd_keys": [],
+            },
+        }
+    )
+    rep = pipeline.run_data(cfg, store, out_root=tmp_path / "norm")
+    assert len(store.failures) == 1
+    assert "AttributeError" in store.failures[0]
+    assert rep.series == {}
+
+    # Local repo and home prefixes are scrubbed from quarantine reasons
+    rf = raw.RawFile(
+        "oecd",
+        day,
+        "x.csv",
+        tmp_path / "x.csv",
+        "0" * 64,
+        "https://e.test",
+        "2026-12-25T00:00:00Z",
+        200,
+    )
+    msg = store.quarantine(
+        rf, f"bad file at {raw.REPO_ROOT / 'secret'} and {Path.home() / 'cache'}", required=True
+    )
+    assert str(raw.REPO_ROOT) not in msg
+    assert str(Path.home()) not in msg
+    assert "<repo>" in msg and "~" in msg
+
+
+def test_raw_store_max_timeout_caps_requests_timeout(tmp_path: Path, monkeypatch):
+    from ffcast.data import raw
+    from ffcast.data.raw import RawStore
+
+    seen_timeouts: list[int] = []
+
+    def fake_get(url, params=None, headers=None, timeout=300):
+        seen_timeouts.append(timeout)
+        return _FakeResp(200, b"ok", url)
+
+    monkeypatch.setattr(raw.requests, "get", fake_get)
+    store = RawStore(root=tmp_path / "raw", today=dt.date(2026, 12, 25), max_timeout=120)
+    store.fetch("oecd", "s.csv", "https://example.test/s.csv", timeout=600)
+    store.fetch("valet", "v.json", "https://example.test/v.json", timeout=60)
+    assert seen_timeouts == [120, 60]
+
+
+def test_ea_oecd_series_attempts_all_areas_without_short_circuit(tmp_path: Path, monkeypatch):
+    from ffcast.data import pipeline, raw
+    from ffcast.data.pipeline import RunReport
+    from ffcast.data.raw import RawStore
+
+    monkeypatch.setattr(raw, "RETRY_WAITS", (0, 0))
+    day = dt.date(2026, 12, 25)
+    spec = {"measure": "TOVM", "unit": "IX", "activity": "G47"}
+
+    # 1. All 3 EA areas fail -> all 3 recorded in required_failed
+    monkeypatch.setattr(raw.requests, "get", lambda url, **kw: _FakeResp(403, b"denied", url))
+    s_all = RawStore(root=tmp_path / "r_all", today=day)
+    rep_all = RunReport(download_date=day)
+    saved_all: list[str] = []
+    pipeline._oecd_series(
+        s_all,
+        rep_all,
+        lambda sid, *_args: saved_all.append(sid),
+        "EA",
+        "M",
+        spec,
+        "conservative",
+        25,
+        required=True,
+    )
+    assert len(s_all.required_failed) == 3
+    assert s_all.required_ok == set()
+    assert saved_all == []
+
+    # 2. EA18 fails (corrupt 200), EA19 and EA20 succeed -> 1 failed, 2 ok, no partial spliced output
+    good_ea19 = (
+        b"DATAFLOW,REF_AREA,FREQ,MEASURE,UNIT_MEASURE,ACTIVITY,EDITION,TIME_PERIOD,OBS_VALUE\n"
+        b"X,EA19,M,TOVM,IX,G47,202611,2026-10,100.0\n"
+    )
+    good_ea20 = (
+        b"DATAFLOW,REF_AREA,FREQ,MEASURE,UNIT_MEASURE,ACTIVITY,EDITION,TIME_PERIOD,OBS_VALUE\n"
+        b"X,EA20,M,TOVM,IX,G47,202612,2026-11,101.0\n"
+    )
+
+    def partial_get(url, **kw):
+        if "/EA18." in url:
+            return _FakeResp(200, b"<html>bad</html>", url)
+        if "/EA19." in url:
+            return _FakeResp(200, good_ea19, url)
+        if "/EA20." in url:
+            return _FakeResp(200, good_ea20, url)
+        raise AssertionError(f"unexpected URL {url}")
+
+    monkeypatch.setattr(raw.requests, "get", partial_get)
+    s_part = RawStore(root=tmp_path / "r_part", today=day)
+    rep_part = RunReport(download_date=day)
+    saved_part: list[str] = []
+    pipeline._oecd_series(
+        s_part,
+        rep_part,
+        lambda sid, *_args: saved_part.append(sid),
+        "EA",
+        "M",
+        spec,
+        "conservative",
+        25,
+        required=True,
+    )
+    assert len(s_part.required_failed) == 1
+    assert ("oecd", "EA18_M_TOVM_IX_G47.csv") in s_part.required_failed
+    assert s_part.required_ok == {
+        ("oecd", "EA19_M_TOVM_IX_G47.csv"),
+        ("oecd", "EA20_M_TOVM_IX_G47.csv"),
+    }
+    assert saved_part == []
+
+
+def test_shared_dbnomics_quarantine_removes_sibling_parquet(tmp_path: Path, monkeypatch):
+    import json
+
+    from ffcast.config import Target, load_config
+    from ffcast.data import pipeline, raw
+    from ffcast.data.raw import RawStore
+
+    monkeypatch.setattr(raw, "RETRY_WAITS", (0, 0))
+    day = dt.date(2026, 12, 25)
+    base_cfg = load_config()
+    cfg = base_cfg.model_copy(
+        update={
+            "economies": ["CA"],
+            "targets": {
+                "CA": {
+                    "gdp": Target(
+                        name="GDP",
+                        freq="Q",
+                        vintages={"source": "statcan_rt", "table": "36100431"},
+                        latest={"source": "valet", "series": "V_TEST"},
+                        transform="log_diff",
+                    ),
+                    "consumption": Target(
+                        name="Consumption",
+                        freq="Q",
+                        vintages={"source": "statcan_rt", "table": "36100431"},
+                        latest={"source": "valet", "series": "V_TEST2"},
+                        transform="log_diff",
+                    ),
+                }
+            },
+            "conditioning": {"CA": []},
+            "vintage_sources": {
+                **base_cfg.vintage_sources,
+                "cross_check_oecd": [],
+                "cross_check_rtd_keys": [],
+            },
+        }
+    )
+
+    # estim_24 (gdp) has finite obs, estim_12 (consumption) has zero obs
+    partial_dbnomics = json.dumps(
+        {
+            "series": {
+                "num_found": 1,
+                "docs": [
+                    {
+                        "dimensions": {
+                            "estim": "estim_24",
+                            "price": "price_1",
+                            "sea_adj": "sea_adj_1",
+                            "relea": "R1",
+                        },
+                        "dimensions_labels": {"relea": "January 15, 2026"},
+                        "period": ["2025-Q3"],
+                        "value": [100.0],
+                    }
+                ],
+            },
+            "dataset": {"dimensions_values_labels": {"relea": {"R1": "January 15, 2026"}}},
+        }
+    ).encode()
+    good_valet_1 = json.dumps(
+        {"observations": [{"d": "2026-11-01", "V_TEST": {"v": "10.0"}}]}
+    ).encode()
+    good_valet_2 = json.dumps(
+        {"observations": [{"d": "2026-11-01", "V_TEST2": {"v": "20.0"}}]}
+    ).encode()
+
+    def fake_get(url, **kw):
+        if "statcan.gc.ca" in url:
+            return _FakeResp(403, b"cf", url)
+        if "db.nomics.world" in url:
+            return _FakeResp(200, partial_dbnomics, url)
+        if "V_TEST2" in url:
+            return _FakeResp(200, good_valet_2, url)
+        if "V_TEST" in url:
+            return _FakeResp(200, good_valet_1, url)
+        if "data.ecb.europa.eu" in url:
+            return _FakeResp(403, b"diag", url)
+        raise AssertionError(f"unexpected URL {url}")
+
+    monkeypatch.setattr(raw.requests, "get", fake_get)
+    out_root = tmp_path / "norm"
+    store = RawStore(root=tmp_path / "raw", today=day)
+    rep = pipeline.run_data(cfg, store, out_root=out_root)
+
+    gdp_sid = "dbnomics:STATCAN/36100431/estim_24.price_1.sea_adj_1"
+    cons_sid = "dbnomics:STATCAN/36100431/estim_12.price_1.sea_adj_1"
+    assert (
+        "dbnomics",
+        "STATCAN_36100431_estim_24-estim_12_price_1_sea_adj_1.json",
+    ) in store.required_failed
+    assert gdp_sid not in rep.series
+    assert cons_sid not in rep.series
+    assert not (out_root / f"{pipeline.safe_name(gdp_sid)}.parquet").exists()
+    assert not (out_root / f"{pipeline.safe_name(cons_sid)}.parquet").exists()
+    # Both valet latest series still succeeded
+    assert "valet:V_TEST" in rep.series
+    assert "valet:V_TEST2" in rep.series

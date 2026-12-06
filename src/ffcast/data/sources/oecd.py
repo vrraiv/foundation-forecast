@@ -40,13 +40,22 @@ def series_id(ref_area: str, freq: str, measure: str, unit: str, activity: str) 
 
 
 def download(
-    store: RawStore, ref_area: str, freq: str, measure: str, unit: str, activity: str
+    store: RawStore,
+    ref_area: str,
+    freq: str,
+    measure: str,
+    unit: str,
+    activity: str,
+    *,
+    required: bool = True,
 ) -> RawFile:
     """All editions of one series, CSV without labels (labels contain quoted commas)."""
     k = key(ref_area, freq, measure, unit, activity)
     url = f"{BASE}/{DATAFLOW}/{k}"
     name = f"{ref_area}_{freq}_{measure}_{unit}_{activity}.csv"
-    return store.fetch(SOURCE, name, url, params={"format": "csvfile"}, timeout=600)
+    return store.fetch(
+        SOURCE, name, url, params={"format": "csvfile"}, timeout=600, required=required
+    )
 
 
 def parse_csv(path: Path) -> pd.DataFrame:

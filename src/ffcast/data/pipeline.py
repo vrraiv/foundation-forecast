@@ -7,16 +7,64 @@ from __future__ import annotations
 import datetime as dt
 import json
 import re
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from ..config import Config, load_config
 from . import pseudo
-from .raw import DownloadError, RawStore
+from .raw import DownloadError, RawFile, RawStore, _scrub_local_paths
 from .sources import dbnomics, ecb_rtd, eurostat, financial, oecd, statcan, valet
 from .store import NORMALISED_ROOT, as_of, read_table, snapshots_to_changelog, write_table
+
+_PARSE_ERRORS = (
+    ValueError,
+    KeyError,
+    TypeError,
+    AttributeError,
+    IndexError,
+    pd.errors.ParserError,
+    pd.errors.EmptyDataError,
+    zipfile.BadZipFile,
+    UnicodeDecodeError,
+)
+
+
+def _has_finite_obs(table: pd.DataFrame) -> bool:
+    if table.empty:
+        return False
+    vals = pd.to_numeric(table["value"], errors="coerce")
+    return bool(((table["action"] == "R") & np.isfinite(vals)).any())
+
+
+def _normalise_and_save(
+    store: RawStore,
+    rep: RunReport,
+    save,
+    rf: RawFile,
+    fn,
+    sid: str,
+    source: str,
+    label: str,
+    *,
+    required: bool = True,
+) -> bool:
+    try:
+        table = fn()
+    except _PARSE_ERRORS as e:
+        msg = store.quarantine(rf, f"{type(e).__name__}: {e}", required=required)
+        rep.problem(f"{label}: {msg}")
+        return False
+    if not _has_finite_obs(table):
+        msg = store.quarantine(rf, "zero finite observations", required=required)
+        rep.problem(f"{label}: {msg}")
+        return False
+    save(sid, table, source, [str(rf.path)])
+    return True
+
 
 OECD_AREAS = {"CA": ["CAN"], "EA": ["EA18", "EA19", "EA20"]}
 MAX_EDITION_LAG_MONTHS = 12  # an edition whose newest observation is older than this is broken
@@ -69,6 +117,8 @@ def run_data(
         rep.add(sid, p, sha, len(table), source, raw)
 
     oecd_done: set[tuple] = set()
+    rtd_done: set[str] = set()
+    statcan_probe_done: dict[str, RawFile | None] = {}
     pseudo_specs: list[tuple[str, str, dict]] = []
     for econ, targets in cfg.targets.items():
         for tname, t in targets.items():
@@ -89,11 +139,17 @@ def run_data(
                         if k in oecd_done:
                             continue
                         oecd_done.add(k)
-                        _oecd_series(store, rep, save, econ, t.freq, spec, rule, day)
+                        _oecd_series(store, rep, save, econ, t.freq, spec, rule, day, required=True)
                     elif src == "ecb_rtd":
-                        _rtd_series(store, rep, save, spec["key"])
+                        key = spec["key"]
+                        if key in rtd_done:
+                            continue
+                        rtd_done.add(key)
+                        _rtd_series(store, rep, save, key, required=True)
                     elif src == "statcan_rt":
-                        _statcan_realtime(store, rep, save, spec["table"], tname)
+                        _statcan_realtime(
+                            store, rep, save, spec["table"], tname, statcan_probe_done
+                        )
                     else:
                         rep.problem(f"{econ}/{tname}: unknown vintage source {src}")
                 except DownloadError as e:
@@ -115,11 +171,15 @@ def run_data(
             series = base.split(":", 1)[1]
             try:
                 rf = valet.download(store, series)
-                save(
+                _normalise_and_save(
+                    store,
+                    rep,
+                    save,
+                    rf,
+                    lambda rf=rf, series=series: valet.normalise(rf.path, series, store.today),
                     valet.series_id(series),
-                    valet.normalise(rf.path, series, store.today),
                     valet.SOURCE,
-                    [str(rf.path)],
+                    f"{econ}/{tname} [pseudo base {base}]",
                 )
             except DownloadError as e:
                 rep.problem(f"{econ}/{tname} [pseudo base {base}]: {e}")
@@ -142,32 +202,56 @@ def run_data(
                     if k in oecd_done:
                         continue
                     oecd_done.add(k)
-                    _oecd_series(store, rep, save, econ, spec["freq"], spec, rule, day)
+                    _oecd_series(
+                        store, rep, save, econ, spec["freq"], spec, rule, day, required=True
+                    )
                 elif src == "ecb_rtd":
-                    _rtd_series(store, rep, save, spec["key"])
+                    key = spec["key"]
+                    if key in rtd_done:
+                        continue
+                    rtd_done.add(key)
+                    _rtd_series(store, rep, save, key, required=True)
                 elif src == "ecb_sdw":
                     rf = financial.download_ecb(store, spec["flow"], spec["key"])
-                    save(
+                    _normalise_and_save(
+                        store,
+                        rep,
+                        save,
+                        rf,
+                        lambda rf=rf, spec=spec: financial.normalise_ecb(
+                            rf.path, spec["flow"], spec["key"]
+                        ),
                         financial.ecb_series_id(spec["flow"], spec["key"]),
-                        financial.normalise_ecb(rf.path, spec["flow"], spec["key"]),
                         "ecb",
-                        [str(rf.path)],
+                        f"conditioning {econ} {spec.get('name', spec)}",
                     )
                 elif src == "valet_monthly":
                     rf = financial.download_valet(store, spec["series"])
-                    save(
+                    _normalise_and_save(
+                        store,
+                        rep,
+                        save,
+                        rf,
+                        lambda rf=rf, spec=spec: financial.normalise_valet_monthly(
+                            rf.path, spec["series"]
+                        ),
                         financial.valet_series_id(spec["series"]),
-                        financial.normalise_valet_monthly(rf.path, spec["series"]),
                         "valet",
-                        [str(rf.path)],
+                        f"conditioning {econ} {spec.get('name', spec)}",
                     )
                 elif src == "valet_daily":
                     rf = financial.download_valet(store, spec["series"])
-                    save(
+                    _normalise_and_save(
+                        store,
+                        rep,
+                        save,
+                        rf,
+                        lambda rf=rf, spec=spec: financial.normalise_valet_daily(
+                            rf.path, spec["series"]
+                        ),
                         financial.valet_series_id(spec["series"]),
-                        financial.normalise_valet_daily(rf.path, spec["series"]),
                         "valet",
-                        [str(rf.path)],
+                        f"conditioning {econ} {spec.get('name', spec)}",
                     )
                 else:
                     rep.problem(f"conditioning {econ}: unknown source {src}")
@@ -180,19 +264,24 @@ def run_data(
             continue
         oecd_done.add(k)
         try:
-            _oecd_series(store, rep, save, spec["econ"], spec["freq"], spec, rule, day)
+            _oecd_series(
+                store, rep, save, spec["econ"], spec["freq"], spec, rule, day, required=False
+            )
         except DownloadError as e:
             rep.problem(f"cross-check OECD {k}: {e}")
 
     for key in cfg.vintage_sources.get("cross_check_rtd_keys", []):
+        if key in rtd_done:
+            continue
+        rtd_done.add(key)
         try:
-            _rtd_series(store, rep, save, key)
+            _rtd_series(store, rep, save, key, required=False)
         except DownloadError as e:
             rep.problem(f"cross-check RTD {key}: {e}")
 
     for name, url in RTD_BULK.items():
         try:
-            store.fetch("rtd-bulk", name, url, timeout=900)
+            store.fetch("rtd-bulk", name, url, timeout=900, required=False)
         except DownloadError as e:
             rep.problem(f"RTD bulk {name}: {e}")
 
@@ -216,12 +305,41 @@ def as_of_latest(table: pd.DataFrame, sid: str) -> pd.Series:
     return as_of(table, [sid], last, strict=False)[sid]
 
 
-def _oecd_series(store, rep, save, econ, freq, spec, rule, day):
-    raws, tables = [], []
+def _oecd_series(store, rep, save, econ, freq, spec, rule, day, *, required: bool = True):
+    raw_files, raws, tables = [], [], []
+    any_failed = False
     for area in OECD_AREAS[econ]:
-        rf = oecd.download(store, area, freq, spec["measure"], spec["unit"], spec["activity"])
+        try:
+            rf = oecd.download(
+                store,
+                area,
+                freq,
+                spec["measure"],
+                spec["unit"],
+                spec["activity"],
+                required=required,
+            )
+        except DownloadError as e:
+            rep.problem(f"{econ} {spec['measure']} [oecd {area}]: {e}")
+            any_failed = True
+            continue
+        try:
+            df_area = oecd.parse_csv(rf.path)
+        except _PARSE_ERRORS as e:
+            msg = store.quarantine(rf, f"{type(e).__name__}: {e}", required=required)
+            rep.problem(f"OECD {econ} {spec['measure']} [{area}]: {msg}")
+            any_failed = True
+            continue
+        if not np.isfinite(df_area["OBS_VALUE"]).any():
+            msg = store.quarantine(rf, "zero finite observations", required=required)
+            rep.problem(f"OECD {econ} {spec['measure']} [{area}]: {msg}")
+            any_failed = True
+            continue
+        raw_files.append(rf)
         raws.append(str(rf.path))
-        tables.append(oecd.parse_csv(rf.path))
+        tables.append(df_area)
+    if any_failed:
+        return
     df = pd.concat(tables, ignore_index=True)
     # Splice: each edition must come from exactly one area code
     per_ed = df.groupby("EDITION")["REF_AREA"].nunique()
@@ -251,31 +369,57 @@ def _oecd_series(store, rep, save, econ, freq, spec, rule, day):
                 continue
             yield oecd.edition_vintage_date(ed, rule, day), f"{ed}:{g['REF_AREA'].iloc[0]}", s
 
-    save(sid, snapshots_to_changelog(snaps(), sid, oecd.SOURCE), oecd.SOURCE, raws)
+    try:
+        changelog = snapshots_to_changelog(snaps(), sid, oecd.SOURCE)
+    except _PARSE_ERRORS as e:
+        for rf in raw_files:
+            msg = store.quarantine(rf, f"{type(e).__name__}: {e}", required=required)
+            rep.problem(f"OECD {econ} {spec['measure']} [{rf.name}]: {msg}")
+        return
+    if not _has_finite_obs(changelog):
+        for rf in raw_files:
+            msg = store.quarantine(
+                rf, "zero finite observations after normalisation", required=required
+            )
+            rep.problem(f"OECD {econ} {spec['measure']} [{rf.name}]: {msg}")
+        return
+    save(sid, changelog, oecd.SOURCE, raws)
 
 
-def _rtd_series(store, rep, save, key):
-    rf = ecb_rtd.download_history(store, key)
-    table, problems = ecb_rtd.normalise(rf.path)
+def _rtd_series(store, rep, save, key, *, required: bool = True):
+    rf = ecb_rtd.download_history(store, key, required=required)
+    try:
+        table, problems = ecb_rtd.normalise(rf.path)
+    except _PARSE_ERRORS as e:
+        msg = store.quarantine(rf, f"{type(e).__name__}: {e}", required=required)
+        rep.problem(f"RTD {key}: {msg}")
+        return
     for p in problems:
         rep.problem(p)
+    if not _has_finite_obs(table):
+        msg = store.quarantine(rf, "zero finite observations", required=required)
+        rep.problem(f"RTD {key}: {msg}")
+        return
     save(ecb_rtd.series_id(key), table, ecb_rtd.SOURCE, [str(rf.path)])
 
 
-def _statcan_realtime(store, rep, save, table_id, tname):
+def _statcan_realtime(store, rep, save, table_id, tname, statcan_probe_done=None):
     """Vintages of a StatCan real-time table. The source of record for the backtest is the
     DBnomics mirror of 36-10-0431 (fixed before the first full run); the StatCan zip is fetched
     when the WDS lets it through and kept as evidence for the planned switch to direct parsing
     (`statcan.normalise_realtime_table`), which changes series ids and therefore cache keys and
     is done only as a recorded source change after the run."""
-    rf = statcan.try_download_full_table(store, table_id)
-    if rf is None:
-        rep.problem(f"statcan {table_id}: full-table zip challenged; using DBnomics mirror")
-    else:
-        rep.problem(
-            f"statcan {table_id}: full-table zip downloaded ({rf.sha256[:16]}); DBnomics mirror "
-            "remains the source of record until the direct-parsing switch is recorded"
-        )
+    if statcan_probe_done is None or table_id not in statcan_probe_done:
+        rf = statcan.try_download_full_table(store, table_id, required=False)
+        if statcan_probe_done is not None:
+            statcan_probe_done[table_id] = rf
+        if rf is None:
+            rep.problem(f"statcan {table_id}: full-table zip challenged; using DBnomics mirror")
+        else:
+            rep.problem(
+                f"statcan {table_id}: full-table zip downloaded ({rf.sha256[:16]}); DBnomics mirror "
+                "remains the source of record until the direct-parsing switch is recorded"
+            )
     if table_id != "36100431":
         rep.problem(f"statcan {table_id}: no mirror available; vintages not loaded")
         return
@@ -283,13 +427,22 @@ def _statcan_realtime(store, rep, save, table_id, tname):
     raw = dbnomics.download_realtime(
         store, table_id, ["estim_24", "estim_12"], "price_1", "sea_adj_1"
     )
-    table = dbnomics.normalise(raw.path, table_id, estim, "price_1", "sea_adj_1")
-    save(
+    ok = _normalise_and_save(
+        store,
+        rep,
+        save,
+        raw,
+        lambda: dbnomics.normalise(raw.path, table_id, estim, "price_1", "sea_adj_1"),
         dbnomics.series_id(table_id, estim, "price_1", "sea_adj_1"),
-        table,
         dbnomics.SOURCE,
-        [str(raw.path)],
+        f"dbnomics {table_id} ({tname})",
     )
+    if not ok:
+        for sib_estim in ("estim_24", "estim_12"):
+            sib_sid = dbnomics.series_id(table_id, sib_estim, "price_1", "sea_adj_1")
+            entry = rep.series.pop(sib_sid, None)
+            if entry is not None:
+                Path(entry["path"]).unlink(missing_ok=True)
 
 
 def _latest(store, rep, save, econ, tname, spec):
@@ -298,23 +451,32 @@ def _latest(store, rep, save, econ, tname, spec):
         filters = dict(spec["filters"])
         geo = filters.pop("geo", EUROSTAT_GEO_DEFAULT.get(econ, "EA21"))
         rf = eurostat.download(store, spec["dataset"], filters, geo)
-        table = eurostat.normalise(rf.path, spec["dataset"], {**filters, "geo": geo}, store.today)
-        save(
+        _normalise_and_save(
+            store,
+            rep,
+            save,
+            rf,
+            lambda: eurostat.normalise(
+                rf.path, spec["dataset"], {**filters, "geo": geo}, store.today
+            ),
             eurostat.series_id(spec["dataset"], {**filters, "geo": geo}),
-            table,
             eurostat.SOURCE,
-            [str(rf.path)],
+            f"{econ}/{tname} [latest {src}]",
         )
     elif src == "valet":
         rf = valet.download(store, spec["series"])
-        save(
+        _normalise_and_save(
+            store,
+            rep,
+            save,
+            rf,
+            lambda: valet.normalise(rf.path, spec["series"], store.today),
             valet.series_id(spec["series"]),
-            valet.normalise(rf.path, spec["series"], store.today),
             valet.SOURCE,
-            [str(rf.path)],
+            f"{econ}/{tname} [latest {src}]",
         )
     elif src == "statcan":
-        rf = statcan.try_download_full_table(store, spec["table"])
+        rf = statcan.try_download_full_table(store, spec["table"], required=True)
         if rf is None:
             rep.problem(
                 f"{econ}/{tname}: statcan latest table {spec['table']} unreachable (Cloudflare challenge)"
@@ -328,9 +490,30 @@ def _latest(store, rep, save, econ, tname, spec):
             rep.problem(f"{econ}/{tname}: statcan_wds failed ({e}); using fallback latest source")
             _latest(store, rep, save, econ, tname, spec["fallback"])
             return
-        table, sid = statcan.normalise_wds_latest(
-            rf.path, spec["table"], spec["vector"], rf.download_date
-        )
+        try:
+            table, sid = statcan.normalise_wds_latest(
+                rf.path, spec["table"], spec["vector"], rf.download_date
+            )
+        except _PARSE_ERRORS as e:
+            msg = store.quarantine(rf, f"{type(e).__name__}: {e}", required=True)
+            if spec.get("fallback"):
+                rep.problem(
+                    f"{econ}/{tname}: statcan_wds failed ({msg}); using fallback latest source"
+                )
+                _latest(store, rep, save, econ, tname, spec["fallback"])
+            else:
+                rep.problem(f"{econ}/{tname} [latest {src}]: {msg}")
+            return
+        if not _has_finite_obs(table):
+            msg = store.quarantine(rf, "zero finite observations", required=True)
+            if spec.get("fallback"):
+                rep.problem(
+                    f"{econ}/{tname}: statcan_wds failed ({msg}); using fallback latest source"
+                )
+                _latest(store, rep, save, econ, tname, spec["fallback"])
+            else:
+                rep.problem(f"{econ}/{tname} [latest {src}]: {msg}")
+            return
         save(sid, table, statcan.SOURCE, [str(rf.path)])
     elif src == "statcan_manual":
         rf = statcan.find_manual_table(store, spec["table"])
@@ -339,9 +522,18 @@ def _latest(store, rep, save, econ, tname, spec):
                 f"{econ}/{tname}: no owner-supplied StatCan file {spec['table']}-eng.zip under data/raw/statcan-manual"
             )
         else:
-            table, sid = statcan.normalise_manual_latest(
-                rf.path, spec["table"], dict(spec["member"]), rf.download_date
-            )
+            try:
+                table, sid = statcan.normalise_manual_latest(
+                    rf.path, spec["table"], dict(spec["member"]), rf.download_date
+                )
+            except _PARSE_ERRORS as e:
+                rep.problem(
+                    f"{econ}/{tname} [latest {src}]: {type(e).__name__}: {_scrub_local_paths(str(e))}"
+                )
+                return
+            if not _has_finite_obs(table):
+                rep.problem(f"{econ}/{tname} [latest {src}]: zero finite observations")
+                return
             save(sid, table, statcan.SOURCE, [str(rf.path)])
     else:
         rep.problem(f"{econ}/{tname}: unknown latest source {src}")

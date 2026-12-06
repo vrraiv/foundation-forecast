@@ -30,7 +30,7 @@ def series_id(key: str) -> str:
     return f"{SOURCE}:{key}"
 
 
-def download_history(store: RawStore, key: str) -> RawFile:
+def download_history(store: RawStore, key: str, *, required: bool = True) -> RawFile:
     name = f"RTD_{key.replace('.', '_')}_history.csv"
     return store.fetch(
         SOURCE,
@@ -38,6 +38,7 @@ def download_history(store: RawStore, key: str) -> RawFile:
         f"{BASE}/{key}",
         params={"format": "csvdata", "includeHistory": "true"},
         timeout=600,
+        required=required,
     )
 
 

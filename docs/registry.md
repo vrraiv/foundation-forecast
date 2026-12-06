@@ -277,7 +277,9 @@ never. Division of labour:
   after the machine was off). It asks `ffcast registry-status` whether the current origin is
   done; if not, it runs, verifies, backs up (once `scripts/registry_backup.ps1` exists) and
   publishes the ledger. Because it starts every day, a failed or missed evening is retried the
-  next day as a late run, with no separate retry logic. It commits and pushes
+  next day as a late run, with no separate retry logic (since Amendment 2 it also repeats every
+  45 minutes through the evening, with an end-of-day cut-off: see the section after this one).
+  It commits and pushes
   `ledger/ledger.jsonl` only, and refuses to push if any other local commit is ahead of the
   remote, so it can never publish the owner's unpushed work. Tried once with the registry off:
   it logged "nothing due" and changed nothing.
@@ -293,6 +295,84 @@ never. Division of labour:
   GitHub at all, so a delayed push does not weaken the proof of date.
 - Remaining single point of failure: this machine. If it is unavailable for a whole month, that
   origin is missing from the record and the ledger shows it.
+
+## Evening retries, end-of-day cut-off and worker failures (Amendment 2, items 2.1 and 2.2)
+
+Applies from the 2026-12-25 run (Amendment 2, item 2.5). Where this section differs from the
+2026-11-19 description above, this section governs.
+
+- **Calendar day.** Origin eligibility (`registry-status`, `registry-run`), the raw-store folder
+  date of the snapshot and same-day reuse of downloaded files all use one `America/Toronto`
+  calendar day (`run_date`), resolved once per run (`core.toronto_today()`), whatever the
+  machine's clock zone and whatever the UTC date (which turns over at 19:00 or 20:00 Toronto
+  time).
+- **Intra-evening retries.** The scheduled task starts at 18:00 `America/Toronto` and repeats
+  every 45 minutes for 5 hours 30 minutes: attempts at 18:00, 18:45, 19:30, 20:15, 21:00, 21:45,
+  22:30 and 23:15 (registration command in the header of `scripts/registry_job.ps1`;
+  `-MultipleInstances IgnoreNew`). The job also holds `registry\job.lock` while it works; a
+  start that finds the lock held logs `SKIPPED` and exits 0. Once an origin is sealed, later
+  attempts log "nothing due". A failed attempt seals nothing; the next one reuses the valid files
+  already downloaded that `America/Toronto` day.
+- **Cut-off time: 23:15 `America/Toronto`.** This is the cut-off time of the final scheduled
+  attempt cited by Amendment 2, item 2.1.3. Every scheduled attempt runs
+  `ffcast registry-run <origin> --incomplete-after 23:15 --min-required-share 0.5`, and
+  `registry_run` reads the `America/Toronto` clock *when the snapshot stage finishes*, not when
+  the attempt started:
+  - finished before 23:15 on the run day: only a complete snapshot (every required download
+    succeeded) is sealed; otherwise nothing is sealed and the next start retries;
+  - finished at or after 23:15 on the run day (or after midnight, on a later day): §4's
+    incomplete-snapshot rule is applied (failed required downloads listed in `manifest.json`,
+    the affected targets skipped) only if at least half of the snapshot's distinct required
+    downloads succeeded, i.e. `ok / (ok + failed) >= 0.5` (55 of 60 seals; 10 of 60, or 0 of 0,
+    does not).
+
+  So an attempt that started at 22:30 and is still downloading when the 23:15 start is skipped
+  (lock held) applies the end-of-day rule itself if it finishes at, say, 23:25. If fewer than
+  half succeeded (for example during a host network outage), nothing is sealed and the job
+  retries the next day as a late run under §2, with the same rule at that day's cut-off, until
+  the next origin overtakes it. Diagnostic downloads (item 2.1.1) never block sealing; their
+  failures are recorded in the manifest's `snapshot.diagnostic_failures`, beside
+  `required_downloads_ok` and `required_downloads_failed`. The owner may still run
+  `--accept-incomplete` by hand at any time, without the 50% condition.
+- **Each attempt rebuilds the snapshot's tables.** `take_snapshot` deletes
+  `snapshot/normalised` at the start of every attempt, so a normalised table written by an
+  earlier attempt (possibly on an earlier day) can never stand in for a source that failed in
+  this one. `snapshot/raw` is kept: valid files from the same `America/Toronto` day are reused
+  from it, and `.error` and `.quarantine` files stay there as the record of what was received
+  (they are part of the snapshot digest). Each HTTP GET attempt in a registry snapshot is capped
+  at 120 seconds (`SNAPSHOT_MAX_TIMEOUT`), so even a complete hang of all OECD endpoints (~3.8 h)
+  finishes inside the task's 8-hour execution limit.
+- **Worker-level failures (item 2.2).** If, in either information set (`realtime` or `live`), an
+  active foundation model's worker does not complete (`status != "ok"`: memory pre-flight
+  refusal, crash, timeout) or returns an execution error for every task sent to it, the run
+  fails and nothing is sealed, also at the 23:15 attempt and also with `--accept-incomplete`; the
+  next scheduled attempt (or day) retries, as a late run once past the origin day. Not failures:
+  a model with no tasks in an information set because every target was skipped (no worker is
+  started), and forecasts the worker returned that §5's numerical-validity guard then rejects
+  (stored as `error` rows even if every forecast trips it). If a persistent environment failure
+  blocks a worker across retries, the owner may seal by hand with
+  `ffcast registry-run <origin> --allow-worker-failure` (combinable with `--accept-incomplete`);
+  the manifest then carries `worker_override: {"allowed": true, "failures": [...]}`. The job
+  never passes this flag.
+- **Early warning.** `registry-status` reports `tree_dirty`; when nothing is due and the working
+  tree is dirty, the job logs a WARNING, because a live run on the origin day would be refused
+  until the tree is clean.
+- **Publishing the ledger.** Local changes are compared with `origin/main...HEAD` (three dots:
+  the local commits only). If `origin/main` has moved on and the only local commits touch
+  `ledger/ledger.jsonl`, the job rebases them onto `origin/main` after sealing (never before a
+  run), and only on a clean tree; a failed rebase is aborted, logged, and the commit stays local
+  for the owner.
+- **`statcan_manual` is intentionally inactive in live snapshots.** In `configs/default.yaml` it
+  is only the `fallback` of the `statcan_wds` `latest` source of Statistics Canada table
+  `18100256` (core CPI): an owner-supplied, hash-registered browser download of the full table
+  under `data/raw/statcan-manual/<day>/` (2026-11-18). A registry snapshot's raw store is
+  `<origin>/snapshot/raw`, which has no `statcan-manual` folder, so if the scripted `statcan_wds`
+  download fails the fallback finds nothing and the gap is recorded in the snapshot's `problems`
+  (and the failed download handled as above). This is deliberate: copying the older static zip
+  into a snapshot would put data dated before `run_date` into the `live` information set as if
+  it had been fetched at the run (§3), make the snapshot something other than the public data
+  downloaded at the run (§4), and silently substitute one source for another (Rule 5 of
+  `STARTUP_PROMPT.md`). `data/raw/statcan-manual` is used by the backtest data only.
 
 ## Not built
 

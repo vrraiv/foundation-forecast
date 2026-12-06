@@ -24,26 +24,42 @@ WDS = "https://www150.statcan.gc.ca/t1/wds/rest"
 SOURCE = "statcan"
 
 
-def try_download_full_table(store: RawStore, product_id: str) -> RawFile | None:
+def try_download_full_table(
+    store: RawStore, product_id: str, *, required: bool = False
+) -> RawFile | None:
     """getFullTableDownloadCSV returns a JSON with a zip URL; both hops may be challenged."""
     try:
         meta = store.fetch(
             SOURCE,
             f"{product_id}_download_link.json",
             f"{WDS}/getFullTableDownloadCSV/{product_id}/en",
+            required=required,
         )
     except DownloadError:
         return None
     import json
 
-    obj = json.loads(meta.path.read_text(encoding="utf-8"))
-    url = obj.get("object")
-    if not url:
+    try:
+        obj = json.loads(meta.path.read_text(encoding="utf-8"))
+    except (ValueError, TypeError, UnicodeDecodeError) as e:
+        store.quarantine(meta, f"bad link JSON: {e}", required=required)
+        return None
+    url = obj.get("object") if isinstance(obj, dict) else None
+    if not isinstance(url, str) or not url:
+        store.quarantine(
+            meta,
+            f"no download URL in WDS response: {obj!r}"[:160],
+            required=required,
+        )
         return None
     try:
-        return store.fetch(SOURCE, f"{product_id}-eng.zip", url, timeout=900)
+        rf = store.fetch(SOURCE, f"{product_id}-eng.zip", url, timeout=900, required=required)
     except DownloadError:
         return None
+    if not zipfile.is_zipfile(rf.path):
+        store.quarantine(rf, "response is not a valid zip archive", required=required)
+        return None
+    return rf
 
 
 MANUAL_SOURCE = "statcan-manual"

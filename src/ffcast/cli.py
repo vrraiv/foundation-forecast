@@ -283,6 +283,21 @@ def registry_run(
     accept_incomplete: bool = typer.Option(
         False, help="Seal although some downloads failed (affected targets are skipped)"
     ),
+    min_required_share: float | None = typer.Option(
+        None,
+        help="With --accept-incomplete: seal only if at least this share (0 to 1) of the "
+        "required downloads succeeded (the scheduled end-of-day attempt passes 0.5)",
+    ),
+    allow_worker_failure: bool = typer.Option(
+        False,
+        help="Owner override: seal although a foundation-model worker failed; recorded in "
+        "manifest.json as worker_override (Amendment 2, item 2.2)",
+    ),
+    incomplete_after: str | None = typer.Option(
+        None,
+        help="HH:MM in America/Toronto: if the snapshot finishes at or after this time on the "
+        "run day, apply --accept-incomplete (scheduled job passes 23:15)",
+    ),
 ) -> None:
     """Run one live registry origin: snapshot, forecast, seal, ledger entry (Phase 5)."""
     import datetime as dt
@@ -290,13 +305,24 @@ def registry_run(
 
     from .registry import core
 
+    if min_required_share is not None and not 0.0 <= min_required_share <= 1.0:
+        raise typer.BadParameter("must be within [0, 1]", param_hint="--min-required-share")
+    if incomplete_after is not None:
+        try:
+            core._parse_hhmm(incomplete_after)
+        except ValueError as e:
+            raise typer.BadParameter(str(e), param_hint="--incomplete-after") from e
     res = core.registry_run(
         dt.date.fromisoformat(origin) if origin else None,
         paths=_registry_paths(root, ledger),
         dry_run=dry_run,
         accept_incomplete=accept_incomplete,
+        min_required_share=min_required_share,
+        allow_worker_failure=allow_worker_failure,
+        incomplete_after=incomplete_after,
     )
-    res["status_counts"] = {"/".join(k): int(v) for k, v in res["status_counts"].items()}
+    if "status_counts" in res:  # absent when an interrupted run was only completed
+        res["status_counts"] = {"/".join(k): int(v) for k, v in res["status_counts"].items()}
     typer.echo(json.dumps(res, indent=1, default=str))
 
 

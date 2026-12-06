@@ -22,11 +22,13 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -41,6 +43,12 @@ PREREG_PATH = REPO / "PREREGISTRATION.md"
 AMENDMENTS_PATH = REPO / "PREREGISTRATION_AMENDMENTS.md"
 FORMAT = 1
 MODES = ("realtime", "live")
+# Amendment 2, item 2.1.3: origin eligibility, raw-store folder dating and same-day file reuse
+# all use this calendar day, whatever the machine's clock zone.
+RUN_TZ = "America/Toronto"
+# Cap on each HTTP GET attempt in a registry snapshot (seconds), so that a run with many hanging
+# endpoints still ends well inside the scheduled task's 4-hour execution limit.
+SNAPSHOT_MAX_TIMEOUT = 120
 
 FORECAST_COLS = [
     "origin",
@@ -172,6 +180,27 @@ def code_state() -> tuple[str, bool]:
     return _git("rev-parse", "HEAD"), bool(_git("status", "--porcelain"))
 
 
+def toronto_now() -> dt.datetime:
+    """The `America/Toronto` wall-clock time now."""
+    return dt.datetime.now(ZoneInfo(RUN_TZ))
+
+
+def toronto_today() -> dt.date:
+    """The `America/Toronto` calendar day now (Amendment 2, item 2.1.3)."""
+    return toronto_now().date()
+
+
+def _parse_hhmm(spec: str) -> tuple[int, int]:
+    """`"HH:MM"` (24-hour clock) as (hour, minute); ValueError for anything else."""
+    parts = spec.split(":") if isinstance(spec, str) else []
+    if len(parts) != 2 or not all(p.isdigit() and len(p) == 2 for p in parts):
+        raise ValueError(f"expected a time as HH:MM, got {spec!r}")
+    hh, mm = int(parts[0]), int(parts[1])
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        raise ValueError(f"expected a time as HH:MM within 00:00 to 23:59, got {spec!r}")
+    return hh, mm
+
+
 # ------------------------------------------------------------------ snapshot
 
 
@@ -182,12 +211,23 @@ def take_snapshot(cfg: Config, odir: Path, download_date: dt.date) -> dict:
     from ..data.raw import RawStore
 
     snap = odir / "snapshot"
-    store = RawStore(root=snap / "raw", today=download_date)
+    # Every attempt rebuilds the normalised tables from scratch: a table left by an earlier
+    # attempt (possibly an earlier day) must never stand in for a source that failed in this one.
+    # `raw` is kept: same-day files are reused from it, and `.error` / `.quarantine` files stay
+    # on disk as the record of what was received.
+    if (snap / "normalised").exists():
+        shutil.rmtree(snap / "normalised")
+    store = RawStore(root=snap / "raw", today=download_date, max_timeout=SNAPSHOT_MAX_TIMEOUT)
     rep = run_data(cfg, store, out_root=snap / "normalised")
+    # `diagnostic_failures`, `required_ok` and `required_failed` come with the required versus
+    # diagnostic split of Amendment 2, item 2.1.1; the fallbacks keep an older RawStore working
     return {
         "series": len(rep.series),
         "problems": list(rep.problems),
         "download_failures": list(store.failures),
+        "diagnostic_failures": list(getattr(store, "diagnostic_failures", [])),
+        "required_downloads_ok": len(getattr(store, "required_ok", ())),
+        "required_downloads_failed": len(getattr(store, "required_failed", store.failures)),
     }
 
 
@@ -265,7 +305,55 @@ def _run_mode(
     s = pd.concat(mparts, ignore_index=True) if mparts else pd.DataFrame(columns=STATUS_COLS)
     f["input_mode"] = label
     s["input_mode"] = label
-    return f, s, {"workers": workers, **rep, "weights": digests}
+    failed = worker_failures(label, origin, models, res["tasks"], workers, workdir)
+    return f, s, {"workers": workers, **rep, "weights": digests, "worker_failures": failed}
+
+
+def _scrub_local_paths(text: str) -> str:
+    """Replace local repo and home prefixes before error text can enter a public manifest."""
+    out = text
+    for prefix, token in ((REPO, "<repo>"), (Path.home(), "~")):
+        s = str(prefix)
+        if s:
+            for variant in (s, s.replace("\\", "/")):
+                out = re.sub(re.escape(variant), token, out, flags=re.IGNORECASE)
+    return out
+
+
+def worker_failures(
+    label: str,
+    origin: dt.date,
+    models: list[str],
+    tasks_by_model: dict,
+    workers: dict[str, str],
+    workdir: Path,
+) -> list[str]:
+    """Worker-level failures of one information set (Amendment 2, item 2.2): a worker that did
+    not complete, or that returned an execution error for every task sent to it. A model with no
+    tasks started no worker and is not a failure. The worker writes model outputs to `results`
+    before §5's numerical-validity guard is applied (in `stage3`), so forecasts that the guard
+    later rejects are `error` rows, not a worker-level failure."""
+    out: list[str] = []
+    for m in models:
+        tasks = tasks_by_model.get(m, [])
+        if not tasks:
+            continue
+        stem = f"{m}__{origin.isoformat()}__{origin.isoformat()}"
+        state = workers.get(stem)
+        if state != "ok":
+            detail = _scrub_local_paths(state or "missing")[:200]
+            out.append(f"{label}/{m}: worker failed ({detail})")
+            continue
+        rpath = workdir / "responses" / f"{stem}.json"
+        try:
+            resp = json.loads(rpath.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            resp = {}
+        if not (resp.get("results") if isinstance(resp, dict) else None):
+            out.append(
+                f"{label}/{m}: worker returned execution errors for all {len(tasks)} task(s)"
+            )
+    return out
 
 
 def _canonical(f: pd.DataFrame, s: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -445,8 +533,11 @@ def seal(
     dry_run: bool,
     commit: str,
     dirty: bool,
+    worker_override: dict | None = None,
 ) -> dict:
-    """Write the private files of one origin and append its ledger entry. Returns the entry."""
+    """Write the private files of one origin and append its ledger entry. Returns the entry.
+    `worker_override` (Amendment 2, item 2.2) is recorded in the manifest when the owner seals
+    despite a worker-level failure."""
     odir = paths.origin_dir(origin)
     write_frame(f, odir / "forecasts.parquet")
     write_frame(s, odir / "status.parquet")
@@ -492,6 +583,9 @@ def seal(
             "series": snapshot_report.get("series"),
             "problems": snapshot_report.get("problems", []),
             "download_failures": snapshot_report.get("download_failures", []),
+            "diagnostic_failures": snapshot_report.get("diagnostic_failures", []),
+            "required_downloads_ok": snapshot_report.get("required_downloads_ok"),
+            "required_downloads_failed": snapshot_report.get("required_downloads_failed"),
         },
         "pins": pin_hashes,
         "models": {
@@ -501,6 +595,8 @@ def seal(
         "input_modes": list(MODES),
         "live_notes": live_notes,
     }
+    if worker_override is not None:
+        manifest["worker_override"] = worker_override
     mpath = odir / "manifest.json"
     mpath.write_text(
         json.dumps(manifest, indent=1, sort_keys=True) + "\n", encoding="utf-8", newline="\n"
@@ -601,7 +697,7 @@ def status(paths: Paths, cfg: Config | None = None, today: dt.date | None = None
     """Where the registry stands today: the origin a run would be for, and whether that origin
     is done (in the ledger, with its proof). `due` is what a scheduled job acts on."""
     cfg = cfg or load_config()
-    today = today or dt.date.today()
+    today = today or toronto_today()
     origin = current_origin(cfg, today)
     entries = lg.read(paths.ledger)
     entry = next(
@@ -623,6 +719,8 @@ def status(paths: Paths, cfg: Config | None = None, today: dt.date | None = None
         "in_ledger": entry is not None,
         "done": done,
         "due": bool(cfg.registry.get("enabled", False)) and in_record and not done,
+        # early warning for the scheduled job: a live run is refused on a dirty tree
+        "tree_dirty": code_state()[1],
     }
 
 
@@ -635,10 +733,26 @@ def registry_run(
     today: dt.date | None = None,
     models: list[str] | None = None,
     accept_incomplete: bool = False,
+    min_required_share: float | None = None,
+    allow_worker_failure: bool = False,
+    incomplete_after: str | None = None,
 ) -> dict:
+    """One origin: snapshot, forecast, seal, ledger line. `today` is resolved once (the
+    `America/Toronto` day) and used for origin eligibility, the snapshot's folder dating and
+    `run_date`. With `accept_incomplete`, failed required downloads are sealed as in §4.
+    `incomplete_after` ("HH:MM", `America/Toronto`) applies `accept_incomplete` automatically
+    when the snapshot stage finishes at or after that time on the run day (or on a later day):
+    the end-of-day cut-off of Amendment 2 item 2.1.3, decided when the downloads are done rather
+    than when the attempt started. `min_required_share` then seals an incomplete snapshot only if
+    at least that share of the required downloads succeeded. A worker-level failure (item 2.2)
+    is never sealed unless `allow_worker_failure` is given; the override is recorded in the
+    manifest."""
+    if min_required_share is not None and not 0.0 <= min_required_share <= 1.0:
+        raise ValueError(f"min_required_share must be within [0, 1], got {min_required_share}")
+    cutoff = _parse_hhmm(incomplete_after) if incomplete_after is not None else None
     cfg = cfg or load_config()
     paths = paths or Paths()
-    today = today or dt.date.today()
+    today = today or toronto_today()
     origin = origin or current_origin(cfg, today)
     if origin > today:
         raise RuntimeError(f"origin {origin} is in the future (today is {today})")
@@ -681,16 +795,50 @@ def registry_run(
         raise RuntimeError(f"origin {origin} is in the ledger but its private files are missing")
     models = list(cfg.active_foundation_models()) if models is None else models
     run_utc = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
-    snap = take_snapshot(cfg, odir, dt.datetime.now(dt.UTC).date())
-    if snap["download_failures"] and not accept_incomplete:
+    # the snapshot is dated by the same resolved day as the run (not the UTC date, which is the
+    # next day after 19:00 or 20:00 in Toronto)
+    snap = take_snapshot(cfg, odir, today)
+    # the end-of-day cut-off is read off the clock now that the downloads are done: an attempt
+    # that started before the cut-off and was still downloading at it counts as past it
+    allow_incomplete = accept_incomplete
+    if not allow_incomplete and cutoff is not None:
+        now_et = toronto_now()
+        if now_et.date() > today or (
+            now_et.date() == today and (now_et.hour, now_et.minute) >= cutoff
+        ):
+            allow_incomplete = True
+    if snap["download_failures"] and not allow_incomplete:
         # nothing is sealed: files already downloaded today are reused when the run is repeated
         raise RuntimeError(
             f"snapshot incomplete, {len(snap['download_failures'])} download(s) failed after "
             "retries; repeat the run, or pass accept_incomplete to seal without them: "
             + "; ".join(snap["download_failures"][:5])
         )
+    if snap["download_failures"] and min_required_share is not None:
+        req_ok = int(snap.get("required_downloads_ok", 0))
+        req_fail = int(snap.get("required_downloads_failed", len(snap["download_failures"])))
+        req_total = req_ok + req_fail
+        if req_total == 0 or req_ok / req_total < min_required_share:
+            raise RuntimeError(
+                f"snapshot incomplete and only {req_ok}/{req_total} required downloads "
+                f"succeeded (< {min_required_share:.0%}): refusing an automatic incomplete seal; "
+                "nothing is sealed and a later attempt may retry: "
+                + "; ".join(snap["download_failures"][:5])
+            )
     table, manifest = load_snapshot(odir)
     f, s, info = compute_forecasts(cfg, table, manifest, origin, odir / "work", models)
+    failed_workers = [
+        *info["realtime"].get("worker_failures", []),
+        *info["live"].get("worker_failures", []),
+    ]
+    if failed_workers and not allow_worker_failure:
+        # Amendment 2, item 2.2: never sealed automatically, not even with accept_incomplete
+        raise RuntimeError(
+            f"{len(failed_workers)} foundation-model worker failure(s); nothing is sealed, "
+            "repeat the run (the owner may pass allow_worker_failure to seal anyway): "
+            + "; ".join(failed_workers[:5])
+        )
+    override = {"allowed": True, "failures": failed_workers} if failed_workers else None
     entry = seal(
         cfg,
         paths,
@@ -706,6 +854,7 @@ def registry_run(
         dry_run=dry_run,
         commit=commit,
         dirty=dirty,
+        worker_override=override,
     )
     return {
         "origin": origin.isoformat(),
@@ -715,6 +864,7 @@ def registry_run(
         "status_counts": s.groupby(["input_mode", "status"]).size().to_dict(),
         "snapshot_problems": len(snap["problems"]),
         "workers": {k: info[k].get("workers") for k in MODES},
+        "worker_failures": failed_workers,
     }
 
 

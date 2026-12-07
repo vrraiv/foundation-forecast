@@ -363,6 +363,49 @@ def registry_verify(
     raise typer.Exit(code=1 if problems else 0)
 
 
+@app.command("registry-score")
+def registry_score(
+    root: str = typer.Option("", help="Registry folder (default: registry/)"),
+    ledger: str = typer.Option("", help="Ledger file (default: ledger/ledger.jsonl)"),
+    out: str = typer.Option(
+        "",
+        help="Output folder (default: <root>/scoring/<last_origin>/); an existing non-empty "
+        "folder is never overwritten",
+    ),
+    backtest_scores: str = typer.Option(
+        "",
+        help="Backtest scores.csv for the Q5 comparison (default: "
+        "data/backtest/tables/scores.csv if present; an explicit path must exist)",
+    ),
+) -> None:
+    """Score the live record (PREREGISTRATION.md §9). Refused, with nothing computed or written,
+    unless the ledger verifies and every monthly target has at least 12 counting origins
+    (Amendment 2, item 2.4.5). There is no override."""
+    import json
+    from pathlib import Path
+
+    from .eval.store import BACKTEST_ROOT
+    from .registry.scoring import ScoringRefusedError, score_registry
+
+    paths = _registry_paths(root, ledger)
+    bt_path = (
+        Path(backtest_scores)
+        if backtest_scores
+        else (BACKTEST_ROOT / "tables" / "scores.csv" if not root else None)
+    )
+    try:
+        res = score_registry(
+            paths,
+            out_dir=Path(out) if out else None,
+            backtest_scores_path=bt_path,
+            backtest_scores_required=bool(backtest_scores),
+        )
+    except ScoringRefusedError as exc:
+        typer.echo(f"refused: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    typer.echo(json.dumps(res, indent=1, default=str))
+
+
 @app.command("site-export")
 def site_export(
     out: str = typer.Option("", help="Output directory (default site/public/data)"),

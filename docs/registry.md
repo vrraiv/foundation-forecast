@@ -374,10 +374,165 @@ Applies from the 2026-12-25 run (Amendment 2, item 2.5). Where this section diff
   downloaded at the run (§4), and silently substitute one source for another (Rule 5 of
   `STARTUP_PROMPT.md`). `data/raw/statcan-manual` is used by the backtest data only.
 
+## Live outturns and scoring (Bucket 2)
+
+Two modules implement §8 and §9 as clarified by Amendment 2, items 2.3 and 2.4:
+
+- **`ffcast.registry.outturns`** (`build_registry_outturns(paths, cfg)`) builds the outturn
+  frames from the sealed registry snapshots: `live` first releases from the first snapshot of
+  the national series that contains the period (never the initial snapshot itself, whose
+  observations predate the first forecast), revised values from the snapshot 12 scheduled
+  origins later (item 2.4.1). It also builds the cumulative outturns of the levels variant. By
+  its interface contract it computes no forecast error and never reads forecast values
+  (`value`, `mean`).
+- **`ffcast.registry.scoring`** scores the record. Its command is `ffcast registry-score [--root
+  R --ledger L --out DIR --backtest-scores CSV]`. By default it writes to
+  `<root>/scoring/<last_origin>/`, named after the latest sealed origin, so each scoring keeps
+  its own folder (§9: every scoring is reported). It refuses to write into an existing non-empty
+  folder, whether that is the default or `--out`. On the default registry it reads
+  `data/backtest/tables/scores.csv` for the Q5 comparison if that file exists. A path given with
+  `--backtest-scores` must exist, or the run is refused. Either way, the backtest file is
+  checked only after the 12-origin gate has passed. Whether the comparison was included, and
+  from which file, is recorded in the result (`backtest_comparison`) and in the output's
+  `README.md`. There is no `--force`.
+
+### The gate cannot be bypassed
+
+`score_registry` runs these steps in order and stops at the first that fails:
+
+1. `core.verify(paths)` must report no problem. Otherwise `ScoringRefusedError("registry
+   verification failed: ...")` is raised.
+2. `check_scoring_gate` counts origins for each monthly target under item 2.4.5. An origin
+   counts when four conditions hold:
+   - the run was on time (`manifest["late"]` is false);
+   - the target was not `skipped` in `live` mode;
+   - the AR (`univariate`) has status `ok` and a finite horizon-1 `live` `q0.5`;
+   - that forecast's target period has a finite `live` first release.
+
+   The threshold is `registry.first_scoring_min_origins` (12) for **every** monthly target
+   (CA and EA `cpi`, `cpi_core`, `unemp`, `retail`). The code applies a floor of 12, so a
+   configuration value can raise the threshold but never lower it below §9's 12. The 12 origins may differ from one target
+   to another. The gate only checks that values exist; it computes no forecast error.
+
+Below the threshold the command raises `ScoringRefusedError` and exits with code 2. At that
+point no forecast has been compared with an outturn and nothing has been written, so the output
+folder is not even created. Before writing anything, scoring also checks that the outturn join
+matched every first release the gate counted. A key mismatch, for example in `series_id`,
+therefore stops the run instead of producing short tables. The same holds for the levels
+variant: every level forecast row must match a cumulative outturn on `(origin, econ, target,
+input_mode, series_id, last_period, target_period)`. Otherwise the run raises and names up to
+three unmatched rows.
+
+After the gate, and still before anything is read or written, the run is refused if the
+output folder already holds files, or if an explicitly requested backtest scores file is
+missing.
+
+§9 allows scoring at most once every 12 origins. The code does not enforce this; it is the
+owner's procedure, and every scoring is reported.
+
+### Rules applied
+
+- **Point forecast is `q0.5`** for every model, benchmark and combination (item 2.3). The
+  stored `mean` is never used. `combo_fm` is formed at scoring as the equal-weight mean of its
+  five members' quantiles, only where all five exist.
+- **No exclusion window and no weights-date split.** §9 excludes no period of the live record,
+  and under §6 every origin postdates every model's weights.
+- **Late runs (§2).** The main tables include every `realtime` origin, late ones included, and
+  only on-time `live` origins. Late `live` forecasts are scored separately in
+  `scores_live_late.csv`, and their origins are listed in `late_live_origins.csv` with
+  `days_late`.
+- **First releases.** A `realtime` first release flagged late by the outturn builder is excluded
+  as in the backtest (§8). These exclusions are counted per `realtime` series in
+  `late_first_releases.csv` (`n_first_releases`, `n_late_excluded`, `late_periods`), and the
+  total appears in the README. `live` first releases take no lateness exclusion (item 2.4.2).
+  Every `live` first-release row carries `first_release_note`: a first release can already include a
+  revision made in the same month (§8).
+- **Levels variant.** `(last_period, last_level)` is matched by `(origin, econ, target,
+  input_mode)` (item 2.4.3). A non-positive level ratio on a log-difference target gives NaN,
+  with no warning.
+- **Quarterly targets.** Every row of `scores`, `pit`, `mcs` and `cumulative_levels` carries
+  `n_target_periods` (distinct target periods) beside `n`, and an `overlap_caveat` for
+  quarterly targets (item 2.4.4). The caveat also says that the standard errors allow for the
+  overlap with $3h-1$ Bartlett lags or $3h$-origin blocks but stay noisy with few distinct quarters. The DM and MCS
+  formulas are those of `ffcast.eval.scoring`, unchanged.
+- **MCS sample size.** The moving-block bootstrap uses the pre-registered block length
+  $\max(2, h)$, which needs at least that many common origins. A cell gets an MCS only with at
+  least $\max(8, h)$ common origins, so horizon 12 needs 12. Below that the cell has no MCS
+  row, and the block is never shortened.
+
+### Output tables
+
+`scores`, `pit`, `mcs`, `cumulative_levels`, `q5_per_target`, `q5_pooled`, `scores_live_late`,
+`late_live_origins` and `late_first_releases`, written as CSV. The folder also holds `outturns.parquet`,
+`cumulative_outturns.parquet` and a `README.md`.
+
+### Sampling error of relative RMSFE
+
+Let $e_{m,o}$ and $e_{a,o}$ be the model's and the AR's errors at origin $o$, over the $n$
+origins the two share. Define $u_m = e_m^2$ and $u_a = e_a^2$, and write $\mu_m$ and $\mu_a$ for
+their means. The relative RMSFE is
+
+$$r = \sqrt{\mu_m/\mu_a}, \qquad g = \left(\tfrac{r}{2\mu_m},\ -\tfrac{r}{2\mu_a}\right),$$
+
+and its delta-method standard error is
+
+$$\mathrm{se}(r) = \sqrt{g^\top S g / n}.$$
+
+$S$ is the $2\times2$ long-run covariance of the centred $(u_m, u_a)$, with Bartlett
+weights:
+
+$$S = \Gamma_0 + \sum_{k=1}^{\min(b-1,\,n-1)} \left(1 - \tfrac{k}{b}\right)(\Gamma_k + \Gamma_k^\top),
+\qquad b = h \text{ (monthly targets)}, \quad b = 3h \text{ (quarterly targets)}.$$
+
+For monthly targets this is `dm_hln`'s kernel ($h-1$ lags): consecutive monthly origins share
+$h-1$ periods of an $h$-step error. For quarterly targets, origins one month apart can target
+the same quarter, so an $h$-quarter error overlaps for up to $3h-1$ consecutive origins. The
+result is reported as `se_rel_rmsfe` on every relative RMSFE.
+
+Plugged in with $\mu_m = 1.44$ and $\mu_a = 1$, so $r = 1.2$ and $g = (0.417, -0.6)$, for
+independent normal errors ($b = 1$): $g^\top S g = 1.44$, giving $\mathrm{se} \approx 0.35$ at
+$n = 12$ and $0.25$ at $n = 24$. Positively autocorrelated squared errors add positive
+$\Gamma_k$ terms, which raises the standard error.
+
+### Q5 comparison (§9)
+
+The comparison uses stationary variants and first-release outturns, with relative RMSFE to the
+AR of the same mode.
+
+- **`q5_per_target`** puts `live` and `realtime` side by side: `rel_rmsfe_*`,
+  `se_rel_rmsfe_*`, `n_*` and `n_target_periods_*`. It also gives
+  `info_set_diff = rel_rmsfe_live - rel_rmsfe_realtime`. When backtest scores are passed in, it
+  adds `backtest_rel_rmsfe` (realtime mode, `full` sample, `primary` window, `all` split),
+  `live_minus_backtest` and `realtime_minus_backtest` (and the `ex_covid` equivalents when
+  present).
+- **`q5_pooled`** pools across targets after standardising each target by its AR RMSFE:
+
+  $$\mathrm{rel}_t^2 = \frac{\sum_o e_{m,o,t}^2}{\sum_o e_{a,o,t}^2}, \qquad
+  \text{pooled} = \sqrt{\tfrac{1}{K}\textstyle\sum_t \mathrm{rel}_t^2}.$$
+
+  Each of the $K$ targets has equal weight. The pools are `M_h1`, `M_h3`, `M_h6`, `M_h12`,
+  `Q_h1`, `Q_h2`, `Q_h4` and `all_h1`. When backtest scores are passed in, it also adds
+  `backtest_pooled_rel_rmsfe` and `pooled_minus_backtest` (plus `ex_covid` equivalents when
+  present) over the same target set. Each row also reports `min_n_origins` and
+  `max_n_origins`, and the distinct target periods across its targets
+  (`min_n_target_periods`, `max_n_target_periods`; item 2.4.4).
+
+  `se_pooled_rel_rmsfe` is an overlapping delete-$b$ block jackknife over the pool's
+  $n$ sorted origins. The block length is $b = h$ for monthly pools and $b = 3h$ for pools
+  containing quarterly targets (`Q_h*` and `all_h1`). There are $K_b = n - b + 1$ replicates;
+  replicate $j$ deletes origins $j, \dots, j+b-1$ from every target and recomputes the pooled
+  statistic $\hat\theta_{(j)}$. Then
+
+  $$\mathrm{se} = \sqrt{\frac{n-b}{b\,K_b} \sum_{j=1}^{K_b} \left(\hat\theta_{(j)} - \bar\theta\right)^2}.$$
+
+  Deleting whole origins keeps the correlation between targets within an origin. Deleting
+  blocks keeps the overlap of multi-step errors across neighbouring origins. At $b = 1$ the
+  formula is exactly the delete-one jackknife, $\frac{n-1}{n}\sum(\cdot)^2$. With fewer than
+  two blocks ($n < 2b$, for example $n = 5$ at quarterly $h = 1$) it is NaN. It uses no random
+  numbers.
+
 ## Not built
 
-- Scoring of the live record (the pre-registration forbids computing any score before 12
-  origins have outturns; the code will be the backtest's scoring applied to the registry files).
 - Upgrading pending time-stamp proofs to complete Bitcoin attestations and verifying those
   (possible at any later date with public tools; the pending proofs are what must be kept).
 - (Backup: built and tested on 2026-11-19, see below.)

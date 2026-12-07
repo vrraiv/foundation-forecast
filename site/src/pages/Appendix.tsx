@@ -60,7 +60,8 @@ export function Appendix() {
             <dt>90% MCS</dt>
             <dd>
               Model confidence set of Hansen, Lunde and Nason at 90%, with the T-max statistic and a moving-block bootstrap, over the models with
-              complete common forecast dates in the cell.
+              complete common forecast dates in the cell. Membership is read from the published backtest tables, where each cell's candidates
+              were every model specification stored in that run, including specifications not shown on this site.
             </dd>
           </dl>
         </section>
@@ -105,8 +106,10 @@ export function Appendix() {
               above the AR.
             </li>
             <li>
-              Quarterly targets have three monthly forecast dates per quarter. Their n is about three times the number of quarters, and the
-              Diebold-Mariano test overstates significance at short horizons.
+              Quarterly targets have three monthly forecast dates per quarter, so up to three forecast dates share one target quarter. Their n
+              is about three times the number of quarters. The Diebold-Mariano test (horizon minus one lags) and the model confidence set
+              (block length the larger of 2 and the horizon) do not allow for this overlap, so at every quarterly horizon they understate the
+              dependence between forecast dates and overstate significance.
             </li>
             <li>The split at the weights date leaves few forecast dates after it. The TiRex-2 figures after its date rest on a single forecast date.</li>
             <li>The model confidence set keeps nearly every model in nearly every cell. That is low power, not evidence that the models are equally good.</li>
@@ -122,7 +125,8 @@ export function Appendix() {
             <li>
               The comparison with the ECB's Survey of Professional Forecasters and the regressions of forecast errors on forecast revisions.
               They are in sections 6 and 7 of <a href={doc(meta.source.summary)}>the published results document</a>, with the method in{" "}
-              <a href={doc("docs/spf_rounds.md")}>docs/spf_rounds.md</a>.
+              <a href={doc("docs/spf_rounds.md")}>docs/spf_rounds.md</a>. The survey-comparison rows for GDP and unemployment (RGDP, UNEM) are
+              corrected in a dated erratum, <a href={doc("docs/erratum_spf_2026-12-06.md")}>docs/erratum_spf_2026-12-06.md</a>.
             </li>
             <li>The levels variant, in which foundation models forecast the level of a series. Its tables are in section 5.6 of the same document.</li>
             <li>

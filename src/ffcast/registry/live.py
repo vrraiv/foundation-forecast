@@ -24,32 +24,12 @@ import datetime as dt
 import pandas as pd
 
 from ..config import Config
-from ..data.pipeline import EUROSTAT_GEO_DEFAULT
-from ..data.sources import eurostat, valet
+from ..data.pipeline import latest_series_ids
 from ..data.store import as_of
 from ..data.targets import series_id_for
 from ..data.transform import transform
 
 FAR = dt.date(9999, 1, 1)
-
-
-def latest_series_ids(spec: dict, econ: str, table_sids: set[str]) -> list[str]:
-    """Series ids the `latest` spec (and its fallback) may have produced, in order of preference."""
-    out: list[str] = []
-    src = spec["source"]
-    if src == "eurostat":
-        filters = dict(spec["filters"])
-        geo = filters.pop("geo", EUROSTAT_GEO_DEFAULT.get(econ, "EA21"))
-        out.append(eurostat.series_id(spec["dataset"], {**filters, "geo": geo}))
-    elif src == "valet":
-        out.append(valet.series_id(spec["series"]))
-    elif src == "statcan_wds":
-        out.append(f"statcan:{spec['table']}:v{spec['vector']}")
-    elif src == "statcan_manual":
-        out += sorted(s for s in table_sids if s.startswith(f"statcan:{spec['table']}:"))
-    if spec.get("fallback"):
-        out += [s for s in latest_series_ids(spec["fallback"], econ, table_sids) if s not in out]
-    return out
 
 
 def _newest(table: pd.DataFrame, sid: str) -> pd.Series:

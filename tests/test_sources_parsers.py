@@ -922,3 +922,306 @@ def test_shared_dbnomics_quarantine_removes_sibling_parquet(tmp_path: Path, monk
     # Both valet latest series still succeeded
     assert "valet:V_TEST" in rep.series
     assert "valet:V_TEST2" in rep.series
+
+
+def _write_norm_series(out_root: Path, rep, sid: str, periods: list[str], vd: dt.date) -> Path:
+    import pandas as pd
+
+    from ffcast.data import pipeline
+    from ffcast.data.store import write_table
+
+    tbl = pd.DataFrame(
+        {
+            "series_id": sid,
+            "ref_period": periods,
+            "value": [100.0 + i for i in range(len(periods))],
+            "vintage_date": vd,
+            "action": "R",
+            "source": sid.split(":")[0],
+            "vintage_label": vd.isoformat(),
+        }
+    )
+    p = out_root / f"{pipeline.safe_name(sid)}.parquet"
+    sha = write_table(tbl, p)
+    rep.add(sid, p, sha, len(tbl), sid.split(":")[0], [])
+    return p
+
+
+def test_check_target_interior_gaps_contiguous_series_reports_no_problems(tmp_path: Path):
+    from ffcast.config import Target, load_config
+    from ffcast.data import pipeline
+    from ffcast.data.pipeline import RunReport
+
+    day = dt.date(2026, 12, 25)
+    out_root = tmp_path / "norm"
+    out_root.mkdir()
+    base_cfg = load_config()
+    cfg = base_cfg.model_copy(
+        update={
+            "economies": ["CA", "EA"],
+            "targets": {
+                "CA": {
+                    "cpi": Target(
+                        name="CPI",
+                        freq="M",
+                        vintages={
+                            "source": "pseudo",
+                            "base": "valet:V_CPI",
+                            "months_after_period": 1,
+                            "fallback": {
+                                "source": "oecd",
+                                "measure": "CP",
+                                "unit": "IX",
+                                "activity": "_Z",
+                            },
+                        },
+                        latest={"source": "statcan_wds", "table": "18100004", "vector": 41690973},
+                        transform="log_diff",
+                    ),
+                    "blocked_t": Target(
+                        name="Blocked",
+                        freq="M",
+                        vintages=None,
+                        latest={"source": "valet", "series": "V_BLOCKED"},
+                        transform="diff",
+                        blocked="missing source",
+                    ),
+                },
+                "EA": {
+                    "gdp": Target(
+                        name="GDP",
+                        freq="Q",
+                        vintages={
+                            "source": "ecb_rtd",
+                            "key": "Q.S0.S.G_GDPM_TO_C.E",
+                            "fallback": {
+                                "source": "oecd",
+                                "measure": "B1GQ_Q",
+                                "unit": "XDC",
+                                "activity": "_T",
+                            },
+                        },
+                        latest={
+                            "source": "eurostat",
+                            "dataset": "namq_10_gdp",
+                            "filters": {"na_item": "B1GQ", "unit": "CLV_I15", "s_adj": "SCA"},
+                        },
+                        transform="log_diff",
+                    )
+                },
+            },
+        }
+    )
+
+    rep = RunReport(download_date=day)
+    m_periods = ["2024-01", "2024-02", "2024-03", "2024-04"]
+    q_periods = ["2024-Q1", "2024-Q2", "2024-Q3", "2024-Q4"]
+    paths = [
+        _write_norm_series(out_root, rep, "pseudo:valet:V_CPI", m_periods, day),
+        _write_norm_series(out_root, rep, "oecd:CA.M.CP.IX._Z", m_periods, day),
+        _write_norm_series(out_root, rep, "statcan:18100004:v41690973", m_periods, day),
+        _write_norm_series(out_root, rep, "rtd:Q.S0.S.G_GDPM_TO_C.E", q_periods, day),
+        _write_norm_series(out_root, rep, "oecd:EA.Q.B1GQ_Q.XDC._T", q_periods, day),
+        _write_norm_series(
+            out_root,
+            rep,
+            "eurostat:namq_10_gdp[geo=EA21.na_item=B1GQ.s_adj=SCA.unit=CLV_I15]",
+            q_periods,
+            day,
+        ),
+        # Blocked target has a gap, must be skipped
+        _write_norm_series(out_root, rep, "valet:V_BLOCKED", ["2024-01", "2024-04"], day),
+    ]
+    before_bytes = {p: p.read_bytes() for p in paths}
+
+    pipeline._check_target_interior_gaps(cfg, rep)
+    assert rep.problems == []
+    assert {p: p.read_bytes() for p in paths} == before_bytes
+
+
+def test_check_target_interior_gaps_records_monthly_and_quarterly_gaps_without_mutating_parquets(
+    tmp_path: Path, monkeypatch
+):
+    import json
+
+    from ffcast.config import Target, load_config
+    from ffcast.data import pipeline, raw
+    from ffcast.data.raw import RawStore
+
+    monkeypatch.setattr(raw, "RETRY_WAITS", (0, 0))
+    day = dt.date(2026, 12, 25)
+    base_cfg = load_config()
+    cfg = base_cfg.model_copy(
+        update={
+            "economies": ["CA", "EA"],
+            "targets": {
+                "CA": {
+                    "unemp": Target(
+                        name="Unemp",
+                        freq="M",
+                        vintages={},
+                        latest={"source": "valet", "series": "V_UNEMP"},
+                        transform="diff",
+                    )
+                },
+                "EA": {
+                    "gdp": Target(
+                        name="GDP",
+                        freq="Q",
+                        vintages={"source": "ecb_rtd", "key": "Q.S0.S.G_GDPM_TO_C.E"},
+                        latest={
+                            "source": "eurostat",
+                            "dataset": "namq_10_gdp",
+                            "filters": {"na_item": "B1GQ", "unit": "CLV_I15", "s_adj": "SCA"},
+                        },
+                        transform="log_diff",
+                    )
+                },
+            },
+            "conditioning": {"CA": [], "EA": []},
+            "vintage_sources": {
+                **base_cfg.vintage_sources,
+                "cross_check_oecd": [],
+                "cross_check_rtd_keys": [],
+            },
+        }
+    )
+
+    # Monthly series missing 2024-02 and 2024-04 (2 interior gaps)
+    valet_json = json.dumps(
+        {
+            "observations": [
+                {"d": "2024-01-01", "V_UNEMP": {"v": "5.8"}},
+                {"d": "2024-03-01", "V_UNEMP": {"v": "6.0"}},
+                {"d": "2024-05-01", "V_UNEMP": {"v": "6.2"}},
+            ]
+        }
+    ).encode()
+    # Quarterly RTD series missing 2024-Q2 (1 interior gap)
+    rtd_csv = (
+        b"KEY,FREQ,REF_AREA,ADJUSTMENT,RT_ECON_CONCEPT,RT_DENOM,TIME_PERIOD,OBS_VALUE,OBS_STATUS,ACTION,VALID_FROM,VALID_TO\n"
+        b"RTD.Q.S0.S.G_GDPM_TO_C.E,Q,S0,S,G_GDPM_TO_C,E,2024-Q1,100.0,A,Replace,2025-01-10T10:00:00Z,\n"
+        b"RTD.Q.S0.S.G_GDPM_TO_C.E,Q,S0,S,G_GDPM_TO_C,E,2024-Q3,101.0,A,Replace,2025-01-10T10:00:00Z,\n"
+        b"RTD.Q.S0.S.G_GDPM_TO_C.E,Q,S0,S,G_GDPM_TO_C,E,2024-Q4,102.0,A,Replace,2025-04-10T10:00:00Z,\n"
+    )
+    # Contiguous Eurostat latest series (no gaps)
+    eurostat_json = json.dumps(
+        {
+            "version": "2.0",
+            "id": ["time"],
+            "size": [4],
+            "dimension": {
+                "time": {
+                    "category": {"index": {"2024-Q1": 0, "2024-Q2": 1, "2024-Q3": 2, "2024-Q4": 3}}
+                }
+            },
+            "value": {"0": 100.0, "1": 100.5, "2": 101.0, "3": 102.0},
+        }
+    ).encode()
+
+    def fake_get(url, **kw):
+        if "V_UNEMP" in url:
+            return _FakeResp(200, valet_json, url)
+        if "service/data/RTD" in url:
+            return _FakeResp(200, rtd_csv, url)
+        if "ec.europa.eu/eurostat" in url:
+            return _FakeResp(200, eurostat_json, url)
+        if "data.ecb.europa.eu" in url:
+            return _FakeResp(200, b"PK\x05\x06" + b"\x00" * 18, url)
+        raise AssertionError(f"unexpected URL {url}")
+
+    monkeypatch.setattr(raw.requests, "get", fake_get)
+    store = RawStore(root=tmp_path / "raw", today=day)
+    out_root = tmp_path / "norm"
+    rep = pipeline.run_data(cfg, store, out_root=out_root)
+
+    # Diagnostic only: never marks store.required_failed or store.failures
+    assert store.required_failed == set()
+    assert store.failures == []
+    assert rep.problems == [
+        "CA/unemp (valet:V_UNEMP): 2 interior gap(s) in latest vintage (e.g. 2024-02, 2024-04)",
+        "EA/gdp (rtd:Q.S0.S.G_GDPM_TO_C.E): 1 interior gap(s) in latest vintage (e.g. 2024-Q2)",
+    ]
+    assert (out_root / "problems.txt").read_text(encoding="utf-8").splitlines() == rep.problems
+
+    # Re-running _check_target_interior_gaps leaves every normalised parquet byte-identical
+    parquet_Paths = [Path(info["path"]) for info in rep.series.values()]
+    before = {p: p.read_bytes() for p in parquet_Paths}
+    rep_direct = pipeline.RunReport(download_date=day, series=dict(rep.series))
+    pipeline._check_target_interior_gaps(cfg, rep_direct)
+    assert rep_direct.problems == rep.problems
+    assert {p: p.read_bytes() for p in parquet_Paths} == before
+
+
+def test_check_target_interior_gaps_survives_missing_or_corrupt_parquet_and_scrubs_paths(
+    tmp_path: Path,
+):
+    from ffcast.config import Target, load_config
+    from ffcast.data import pipeline, raw
+    from ffcast.data.pipeline import RunReport
+    from ffcast.registry import live
+
+    assert live.latest_series_ids is pipeline.latest_series_ids
+    assert pipeline.latest_series_ids(None, "CA", set()) == []
+
+    day = dt.date(2026, 12, 25)
+    out_root = tmp_path / "norm"
+    out_root.mkdir()
+    base_cfg = load_config()
+    cfg = base_cfg.model_copy(
+        update={
+            "economies": ["CA"],
+            "targets": {
+                "CA": {
+                    "missing_t": Target(
+                        name="Missing",
+                        freq="M",
+                        vintages=None,
+                        latest={"source": "valet", "series": "V_MISSING"},
+                        transform="diff",
+                    ),
+                    "corrupt_t": Target(
+                        name="Corrupt",
+                        freq="M",
+                        vintages=None,
+                        latest={"source": "valet", "series": "V_CORRUPT"},
+                        transform="diff",
+                    ),
+                    "good_gap_t": Target(
+                        name="GoodWithGap",
+                        freq="Q",
+                        vintages=None,
+                        latest={"source": "valet", "series": "V_GOOD_GAP"},
+                        transform="log_diff",
+                    ),
+                }
+            },
+        }
+    )
+
+    rep = RunReport(download_date=day)
+    # 1. Non-existent path inside REPO_ROOT (never created or touched) -> FileNotFoundError with <repo> scrubbed
+    missing_path = raw.REPO_ROOT / "nonexistent_interior_gap_probe.parquet"
+    rep.add("valet:V_MISSING", missing_path, "0" * 64, 1, "valet", [])
+
+    # 2. Corrupt parquet file under tmp_path (under Path.home()) -> ArrowInvalid/OSError with ~ scrubbed
+    corrupt_path = out_root / "corrupt.parquet"
+    corrupt_path.write_bytes(b"not a valid parquet payload")
+    rep.add("valet:V_CORRUPT", corrupt_path, "1" * 64, 1, "valet", [])
+
+    # 3. Valid sibling target with an interior gap -> still checked and reported cleanly
+    _write_norm_series(out_root, rep, "valet:V_GOOD_GAP", ["2024-Q1", "2024-Q3", "2024-Q4"], day)
+
+    pipeline._check_target_interior_gaps(cfg, rep)
+
+    assert len(rep.problems) == 3
+    assert rep.problems[0].startswith("CA/missing_t (valet:V_MISSING): interior-gap check failed (")
+    assert rep.problems[1].startswith("CA/corrupt_t (valet:V_CORRUPT): interior-gap check failed (")
+    assert (
+        rep.problems[2]
+        == "CA/good_gap_t (valet:V_GOOD_GAP): 1 interior gap(s) in latest vintage (e.g. 2024-Q2)"
+    )
+    for msg in rep.problems:
+        assert str(raw.REPO_ROOT) not in msg
+        assert str(Path.home()) not in msg
+    assert "<repo>" in rep.problems[0]

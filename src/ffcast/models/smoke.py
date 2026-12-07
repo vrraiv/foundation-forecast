@@ -103,6 +103,7 @@ def run_benchmarks(
             d["idiosyncratic_ar1"],
             d["max_vars"],
             d.get("maxiter", 100),
+            em_initialization=d.get("em_initialization", True),
         )
         if panel.freq == "M":
             q = panel.quarterly if not panel.quarterly.empty else None

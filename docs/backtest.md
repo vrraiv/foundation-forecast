@@ -75,7 +75,9 @@ Bartlett kernel with h-1 lags), weighted quantile loss (mean pinball loss over t
 quantiles, times two), 80% interval coverage, PIT histogram (ten bins). Model confidence set
 (Hansen, Lunde and Nason; T_max statistic; moving-block bootstrap) at 90% per cell group.
 `combo_fm` is the equal-weight mean of the five univariate foundation-model forecasts where all
-five exist. Tables: `data/backtest/tables/{scores,pit,mcs,cumulative_levels}.csv`.
+five exist. Tables: `data/backtest/tables/{scores,pit,mcs,cumulative_levels}.csv`. For
+quarterly targets the DM lags and the MCS block understate the overlap of monthly origins
+(Deviations 8a).
 
 ## Q4 bias regressions
 
@@ -95,6 +97,7 @@ same definitions inside the first vintage containing the last period needed and 
 months later. Regressions: individual respondents pooled with forecaster fixed effects, the
 consensus mean, each model, and the cross-model mean, on the same rounds and targets. TimesFM's
 `max_horizon` is raised to the SPF horizon for these runs only (recorded in the request file).
+Caveats on both tables' standard errors and the SPF join fix: Deviations 8b and 8c.
 
 ## Deviations after the first full run
 
@@ -239,6 +242,37 @@ against outturns.
    rerun, so its stored rows for that target no longer match the other models' inputs and it
    must be left out of any table regenerated after that; the 19 Nov tables are its complete
    record.
+8. **Caveats and an SPF join fix from the code review of 2026-12-06 (no forecast touched, no
+   rule changed, no published table regenerated).**
+   (a) *Quarterly overlap in Diebold-Mariano and the model confidence set.* Quarterly targets
+   are forecast from monthly origins, so up to three consecutive origins target the same
+   calendar quarter and a quarterly cell's n is about three times its number of distinct
+   quarters. `dm_hln` uses h - 1 Bartlett lags (none at h = 1) and `mcs` a moving block of
+   `max(2, h)`, both counted in origins, where the overlap calls for 3h - 1 lags and a block of
+   3h. Quarterly DM p-values and 90% MCS exclusions in the published tables therefore understate
+   cross-origin dependence at every quarterly horizon, not only the short ones. `scores.csv`,
+   `mcs.csv` and `SUMMARY.md` are not regenerated, so the published hashes stand.
+   (b) *Fixed-event regressions (`bias.py`).* In `bias_fixed_event.csv`, `_sequences` takes the
+   revision between successive available origins for a target period, without requiring them to
+   be consecutive when an origin in between was skipped or errored; quarterly targets use the
+   Bartlett lag `max(horizons["Q"]) - 1 = 3` rather than 11 across monthly origins; and `_hac_ols`
+   applies a one-dimensional Bartlett kernel over the stacked (target_period, origin) rows (in
+   `spf.py`, (forecaster, target, round) rows) rather than clustering by origin or round, which
+   understates standard errors where shocks at the same origin are correlated across horizons,
+   targets or survey respondents. The table is not regenerated.
+   (c) *SPF duplicate-outturn join (`spf.py`, the counterpart of 6b).* `spf_outturns` emits one
+   row per (variable, target, series_id). Where a target switched between its primary ECB RTD
+   source and the OECD fallback across rounds (`RGDP`, `UNEM`), `spf_regressions` merged on
+   (variable, target) without `series_id` and duplicated rows: n is inflated for `RGDP` and
+   `UNEM` in section 7 of the 18 and 19 November summaries, and the duplicates add zero revisions
+   between copies of the same round. `fixed_event_rows` also used the first row's outturn
+   (`iloc[0]`) for every row. Fixed in `spf.py`: model rows match outturns on (variable, target,
+   series_id); survey rows (`spf_individual_fe`, `spf_consensus`) use one outturn per (variable,
+   target), from the primary source where finite and the fallback otherwise; `fixed_event_rows`
+   uses each row's own outturn on deduplicated rounds. `data/backtest/tables/bias_spf_fixed_event.csv`
+   and `SUMMARY.md` are left untouched, so the published `SUMMARY.md` SHA-256 checked by
+   `site_export.py` still holds; the regenerated section 7 table is published separately as
+   `docs/erratum_spf_2026-12-06.md`.
 
 ## Run log
 

@@ -19,6 +19,7 @@ from . import pseudo
 from .raw import DownloadError, RawFile, RawStore, _scrub_local_paths
 from .sources import dbnomics, ecb_rtd, eurostat, financial, oecd, statcan, valet
 from .store import NORMALISED_ROOT, as_of, read_table, snapshots_to_changelog, write_table
+from .targets import series_id_for
 
 _PARSE_ERRORS = (
     ValueError,
@@ -285,6 +286,8 @@ def run_data(
         except DownloadError as e:
             rep.problem(f"RTD bulk {name}: {e}")
 
+    _check_target_interior_gaps(cfg, rep)
+
     (out_root / "manifest.json").write_text(
         json.dumps(
             {"download_date": rep.download_date.isoformat(), "series": rep.series},
@@ -303,6 +306,84 @@ def run_data(
 def as_of_latest(table: pd.DataFrame, sid: str) -> pd.Series:
     last = max(pd.to_datetime(table["vintage_date"]).dt.date)
     return as_of(table, [sid], last, strict=False)[sid]
+
+
+def latest_series_ids(spec: dict | None, econ: str, table_sids: set[str]) -> list[str]:
+    """Series ids the `latest` spec (and its fallback) may have produced, in order of preference."""
+    if not spec:
+        return []
+    out: list[str] = []
+    src = spec.get("source")
+    if src == "eurostat":
+        filters = dict(spec["filters"])
+        geo = filters.pop("geo", EUROSTAT_GEO_DEFAULT.get(econ, "EA21"))
+        out.append(eurostat.series_id(spec["dataset"], {**filters, "geo": geo}))
+    elif src == "valet":
+        out.append(valet.series_id(spec["series"]))
+    elif src == "statcan_wds":
+        out.append(f"statcan:{spec['table']}:v{spec['vector']}")
+    elif src == "statcan_manual":
+        out += sorted(s for s in table_sids if s.startswith(f"statcan:{spec['table']}:"))
+    if spec.get("fallback"):
+        out += [s for s in latest_series_ids(spec["fallback"], econ, table_sids) if s not in out]
+    return out
+
+
+def _check_target_interior_gaps(cfg: Config, rep: RunReport) -> None:
+    table_sids = set(rep.series)
+    for econ, targets in cfg.targets.items():
+        for tname, t in targets.items():
+            if t.blocked:
+                continue
+            sids: list[str] = []
+            if t.vintages:
+                try:
+                    sids.append(series_id_for(t.vintages, econ, t.freq, tname))
+                except (KeyError, ValueError):
+                    pass
+                fb = t.vintages.get("fallback")
+                if fb:
+                    try:
+                        fb_sid = series_id_for(fb, econ, t.freq, tname)
+                        if fb_sid not in sids:
+                            sids.append(fb_sid)
+                    except (KeyError, ValueError):
+                        pass
+            try:
+                lsids = latest_series_ids(t.latest, econ, table_sids)
+            except (KeyError, ValueError, TypeError):
+                lsids = []
+            for lsid in lsids:
+                if lsid not in sids:
+                    sids.append(lsid)
+            for sid in sids:
+                if sid not in rep.series:
+                    continue
+                try:
+                    tbl = read_table(Path(rep.series[sid]["path"]))
+                    if tbl.empty:
+                        continue
+                    ser = as_of_latest(tbl, sid).dropna().sort_index()
+                    if len(ser) < 2:
+                        continue
+                    pidx = pd.PeriodIndex(
+                        [str(p).replace("-Q", "Q") for p in ser.index], freq=t.freq
+                    )
+                    full = pd.period_range(pidx.min(), pidx.max(), freq=t.freq)
+                    missing = full.difference(pidx).sort_values()
+                    if len(missing) > 0:
+                        formatted = [
+                            f"{p.year}-Q{p.quarter}" if t.freq == "Q" else str(p) for p in missing
+                        ]
+                        rep.problem(
+                            f"{econ}/{tname} ({sid}): {len(missing)} interior gap(s) in latest vintage "
+                            f"(e.g. {', '.join(formatted[:3])})"
+                        )
+                except Exception as e:  # noqa: BLE001
+                    rep.problem(
+                        f"{econ}/{tname} ({sid}): interior-gap check failed "
+                        f"({type(e).__name__}: {_scrub_local_paths(str(e))[:200]})"
+                    )
 
 
 def _oecd_series(store, rep, save, econ, freq, spec, rule, day, *, required: bool = True):

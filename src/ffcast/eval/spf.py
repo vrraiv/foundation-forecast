@@ -42,6 +42,7 @@ import pandas as pd
 from ..config import Config, load_config
 from ..data.raw import RawStore
 from ..data.store import as_of, first_appearance, read_all
+from ..data.targets import series_id_for
 from ..models.lean import run_all
 from ..models.panel import build_panel
 from ..models.runner import make_task, model_settings
@@ -415,25 +416,87 @@ def spf_outturns(cfg: Config, points: pd.DataFrame, months_after: int = 12) -> p
 
 def fixed_event_rows(df: pd.DataFrame, id_col: str, outturn_col: str) -> pd.DataFrame:
     """Consecutive-round revisions and errors per (id, variable, calendar-year target)."""
+    cols = ["id", "variable", "target", "round", "revision", "error"]
+    if df.empty:
+        return pd.DataFrame(columns=cols)
     rows = []
     for (fid, var, target), g in df.groupby([id_col, "variable", "target"]):
-        g = g.sort_values("round")
-        if len(g) < 2 or g[outturn_col].isna().all():
+        g = g.drop_duplicates("round").sort_values("round")
+        if len(g) < 2:
             continue
-        f = g["point"].to_numpy(dtype=float)
-        y = float(g[outturn_col].iloc[0])
+        f = pd.to_numeric(g["point"], errors="coerce").to_numpy(dtype=float)
+        y = pd.to_numeric(g[outturn_col], errors="coerce").to_numpy(dtype=float)
+        if not np.isfinite(y).any():
+            continue
         for k in range(1, len(g)):
-            rows.append(
-                {
-                    "id": fid,
-                    "variable": var,
-                    "target": target,
-                    "round": g["round"].iloc[k],
-                    "revision": f[k] - f[k - 1],
-                    "error": y - f[k],
-                }
-            )
-    return pd.DataFrame(rows)
+            if np.isfinite(y[k]) and np.isfinite(f[k]) and np.isfinite(f[k - 1]):
+                rows.append(
+                    {
+                        "id": fid,
+                        "variable": var,
+                        "target": target,
+                        "round": g["round"].iloc[k],
+                        "revision": float(f[k] - f[k - 1]),
+                        "error": float(y[k] - f[k]),
+                    }
+                )
+    return pd.DataFrame(rows, columns=cols)
+
+
+def survey_outturns(
+    cfg: Config, outturns: pd.DataFrame, points: pd.DataFrame | None = None
+) -> pd.DataFrame:
+    """At most one row per (variable, target) for survey forecasts: take the primary vintage
+    source's outturn where finite, else the fallback's."""
+    cols = ["variable", "target", "first_release", "revised_12m"]
+    if outturns.empty:
+        return pd.DataFrame(columns=cols)
+    primary_pairs: set[tuple[str, str]] = set()
+    ea_targets = cfg.targets.get("EA", {})
+    for var, tname in TARGET_FOR.items():
+        t = ea_targets.get(tname)
+        if t is not None and t.vintages:
+            try:
+                primary_pairs.add((var, series_id_for(t.vintages, "EA", t.freq, tname)))
+            except (KeyError, ValueError):
+                pass
+    if (
+        points is not None
+        and not points.empty
+        and {"variable", "series_id", "source_role"} <= set(points.columns)
+    ):
+        prim_pts = points.loc[
+            points["source_role"] == "primary", ["variable", "series_id"]
+        ].drop_duplicates()
+        for var, sid in prim_pts.itertuples(index=False):
+            if pd.notna(var) and pd.notna(sid):
+                primary_pairs.add((str(var), str(sid)))
+
+    def _first_finite(s: pd.Series) -> float:
+        arr = pd.to_numeric(s, errors="coerce").to_numpy(dtype=float)
+        fin = arr[np.isfinite(arr)]
+        return float(fin[0]) if len(fin) else np.nan
+
+    work = outturns.copy()
+    if "series_id" not in work.columns:
+        work["series_id"] = ""
+    work["_sid"] = work["series_id"].fillna("").astype(str)
+    work["_rank"] = [
+        0 if (str(v), s) in primary_pairs else 1
+        for v, s in zip(work["variable"], work["_sid"], strict=True)
+    ]
+    work = work.sort_values(["variable", "target", "_rank", "_sid"], kind="mergesort")
+    rows = []
+    for (var, target), g in work.groupby(["variable", "target"], sort=False):
+        rows.append(
+            {
+                "variable": var,
+                "target": target,
+                "first_release": _first_finite(g["first_release"]),
+                "revised_12m": _first_finite(g["revised_12m"]),
+            }
+        )
+    return pd.DataFrame(rows, columns=cols)
 
 
 def _within(df: pd.DataFrame, by: str) -> pd.DataFrame:
@@ -448,8 +511,8 @@ def spf_regressions(
 ) -> pd.DataFrame:
     used = sorted(rounds)
     micro = micro[(micro["round"].isin(used)) & (micro["target_type"] == "calendar")]
-    o = outturns[["variable", "target", "first_release", "revised_12m"]]
-    micro = micro.merge(o, on=["variable", "target"], how="left")
+    s_out = survey_outturns(cfg, outturns, points)
+    micro = micro.merge(s_out, on=["variable", "target"], how="left")
     cons = (
         micro.groupby(
             ["round", "variable", "target", "first_release", "revised_12m"], dropna=False
@@ -458,19 +521,30 @@ def spf_regressions(
         .reset_index()
     )
     cons["forecaster"] = "consensus"
-    pts = points[points["target"].str.fullmatch(r"\d{4}")].merge(
-        o, on=["variable", "target"], how="left"
+    m_out = (
+        outturns[["variable", "target", "series_id", "first_release", "revised_12m"]]
+        .drop_duplicates(["variable", "target", "series_id"])
+        .copy()
+    )
+    m_out["first_release"] = pd.to_numeric(m_out["first_release"], errors="coerce")
+    m_out["revised_12m"] = pd.to_numeric(m_out["revised_12m"], errors="coerce")
+    pts = points[points["target"].astype(str).str.fullmatch(r"\d{4}")].merge(
+        m_out, on=["variable", "target", "series_id"], how="left"
     )
     fm_members = cfg.models["benchmarks"]["combo_fm"]["of"]
     avg = (
         pts[pts["model"].isin(fm_members)]
-        .groupby(["round", "variable", "target", "first_release", "revised_12m"], dropna=False)
+        .groupby(
+            ["round", "variable", "target", "series_id", "first_release", "revised_12m"],
+            dropna=False,
+        )
         .agg(point=("point", "mean"), n=("model", "nunique"))
         .reset_index()
     )
     avg = avg[avg["n"] == len(fm_members)].drop(columns="n")
     avg["model"] = "combo_fm"
-    pts = pd.concat([pts, avg[pts.columns.intersection(avg.columns)]], ignore_index=True)
+    if not avg.empty:
+        pts = pd.concat([pts, avg[pts.columns.intersection(avg.columns)]], ignore_index=True)
     rows = []
     for outturn in ("first_release", "revised_12m"):
         # individual forecasters, pooled with forecaster fixed effects, per variable
@@ -528,7 +602,38 @@ def spf_regressions(
                     "t": b / se if se > 0 else np.nan,
                 }
             )
-    return pd.DataFrame(rows)
+    return pd.DataFrame(
+        rows, columns=["who", "variable", "outturn", "n", "n_ids", "beta", "se_hac", "t"]
+    )
+
+
+def recompute_spf_regressions_from_store(
+    cfg: Config | None = None,
+    *,
+    spf_root: Path = SPF_ROOT,
+    store: RawStore | None = None,
+    out_csv: Path | None = None,
+) -> pd.DataFrame:
+    """Recompute SPF fixed-event bias regressions read-only from stored SPF parquets and survey
+    windows, refusing to overwrite any existing file or the published backtest table."""
+    cfg = cfg or load_config()
+    if out_csv is not None:
+        out_path = Path(out_csv)
+        published = (BACKTEST_ROOT / "tables" / "bias_spf_fixed_event.csv").resolve()
+        if out_path.resolve() == published or out_path.name.lower() == "summary.md":
+            raise ValueError(f"refusing to write protected backtest output: {out_path}")
+        if out_path.exists():
+            raise ValueError(f"refusing to overwrite existing file: {out_path}")
+    spf_dir = Path(spf_root)
+    micro = pd.read_parquet(spf_dir / "spf_microdata.parquet")
+    points = pd.read_parquet(spf_dir / "model_points.parquet")
+    outturns = pd.read_parquet(spf_dir / "outturns_spf.parquet")
+    rounds = survey_windows(store)
+    reg = spf_regressions(cfg, micro, points, outturns, rounds)
+    if out_csv is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        reg.to_csv(out_path, index=False)
+    return reg
 
 
 # ------------------------------------------------------------------ driver

@@ -85,13 +85,31 @@ boundary is ambiguous between 2026-07-02 and 2026-10-06 and both are recorded.
   conditionally on the variables already observed (shock conditioning); posterior-predictive
   quantiles from 500 seeded draws; step 1 always refers to the first period after the target's
   last observation. Limiting cases tested (tight prior shrinks lags to zero, loose prior
-  reproduces OLS).
+  reproduces OLS). Known limitation (code review 2026-12-06): the model is estimated on the
+  already-differenced series (`log_diff` or `diff`) with Minnesota prior mean 0 on every lag,
+  but keeps the sum-of-coefficients and dummy-initial-observation rows (`soc_grid`, `dio_grid`
+  in `configs/default.yaml`), which the BVAR literature formulates for log-levels. On
+  differenced data they shrink the sum of each variable's own lag coefficients mildly toward 1,
+  scaled by the mean of the first p observations (`ybar`; the row is zero where `ybar` is 0);
+  their effective prior weight is at most about 1% to 7% over the configured grid (at the
+  tightest setting `mu = 0.5`, scaling as `1/mu^2`). Kept as frozen
+  (`design_hash` and `BENCH_CODE_VERSION` 2 unchanged), so the live and backtest BVAR
+  benchmarks stay identical for Q5.
 - **dfm**: statsmodels `DynamicFactorMQ`, 2 factors, factor order 2, idiosyncratic AR(1), EM with
   at most 100 iterations, the first 12 monthly conditioning variables (config order; the Kalman
   filter handles missing values) plus the whole quarterly block; predictions for the periods
   after the target's last observation use the smoothed information set (indicators observed
   after the target count); Gaussian quantiles from the prediction standard errors.
 - **combo_bench**, **combo_fm**: equal-weight averages of quantiles.
+
+Point forecast. Every accuracy, calibration and MCS table of the backtest, and the live Q5
+tables, use `q0.5` as the point forecast for every model and combination. `forecasts.parquet`
+also stores a `mean` column, which only the backtest's fixed-event bias regressions
+(`bias_fixed_event.csv`) read. It is not a like-for-like mean across models: TiRex-2 reports no
+mean (`NaN`), Moirai 2.0's `Moirai2Forecast` uses `QuantileForecastGenerator` with decile levels
+only (no `'mean'` entry), so GluonTS's `QuantileForecast.mean` returns `p50`, and
+`combo_fm`'s `mean` averages the four members that report one (whereas `spf.py` falls back to
+each model's median before cumulating paths, so all five members enter `combo_fm` there).
 
 ## Smoke test and runtime
 
